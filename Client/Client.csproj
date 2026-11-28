@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>ClipLink</AssemblyName>
+    <ApplicationIcon>ClipLink.ico</ApplicationIcon>
+    <Version>0.3.0</Version>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/Protocol.cs" Link="Protocol.cs" />
+  </ItemGroup>
+  <Target Name="PublishRuntimeNotices" AfterTargets="Publish">
+    <ItemGroup>
+      <RuntimeNotice Include="%(ResolvedRuntimePack.PackageDirectory)/LICENSE.TXT"
+                     Condition="Exists('%(ResolvedRuntimePack.PackageDirectory)/LICENSE.TXT')">
+        <NoticeFile>%(ResolvedRuntimePack.Identity).LICENSE.txt</NoticeFile>
+      </RuntimeNotice>
+      <RuntimeNotice Include="%(ResolvedRuntimePack.PackageDirectory)/LICENSE"
+                     Condition="Exists('%(ResolvedRuntimePack.PackageDirectory)/LICENSE')">
+        <NoticeFile>%(ResolvedRuntimePack.Identity).LICENSE.txt</NoticeFile>
+      </RuntimeNotice>
+      <RuntimeNotice Include="%(ResolvedRuntimePack.PackageDirectory)/THIRD-PARTY-NOTICES.TXT"
+                     Condition="Exists('%(ResolvedRuntimePack.PackageDirectory)/THIRD-PARTY-NOTICES.TXT')">
+        <NoticeFile>%(ResolvedRuntimePack.Identity).THIRD-PARTY-NOTICES.txt</NoticeFile>
+      </RuntimeNotice>
+    </ItemGroup>
+    <Copy SourceFiles="@(RuntimeNotice)" DestinationFiles="@(RuntimeNotice->'$(PublishDir)notices/%(NoticeFile)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+</Project>
