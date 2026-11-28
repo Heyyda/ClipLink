@@ -354,7 +354,14 @@ sealed class MainWindow : Form
             if (cachedId != snapshot.Latest) ClearCache();
         }
         else if (snapshot.Latest != cachedId)
-            await ReadLatest(client, ct);
+        {
+            try { await ReadLatest(client, ct); }
+            catch (Exception error) when (!ct.IsCancellationRequested &&
+                (error is IOException or CryptographicException or UnauthorizedAccessException))
+            {
+                received.Text = "Не удалось получить фрагмент. " + Friendly(error);
+            }
+        }
     }
 
     private async Task<byte[]?> ReadLatest(Connection client, CancellationToken ct, bool forPaste = false)

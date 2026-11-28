@@ -10,7 +10,8 @@ namespace ClipLink;
 // crosses the TCP socket. Its decryption key still comes from the account relay.
 internal sealed class LanTransfer : IDisposable
 {
-    private const int DiscoveryPort = 45372;
+    private readonly int discoveryPort;
+    private readonly Guid device;
     private static readonly byte[] Marker = "ClipLink/LAN/v1!"u8.ToArray();
     private static readonly byte[] Magic = "CL-LAN01"u8.ToArray();
     private readonly CancellationTokenSource stop = new();
@@ -23,15 +24,17 @@ internal sealed class LanTransfer : IDisposable
     private readonly UdpClient? discovery;
     private readonly System.Threading.Timer cleanup;
 
-    public LanTransfer(Guid device, string? storage = null)
+    public LanTransfer(Guid device, string? storage = null, int discoveryPort = 45372)
     {
+        this.device = device;
+        this.discoveryPort = discoveryPort;
         directory = storage ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "ClipLink", "lan", device.ToString("N"));
         cleanup = new(_ => { try { lock (files) Prune(); } catch (Exception e) when (Recoverable(e)) { } },
             null, TimeSpan.Zero, TimeSpan.FromMinutes(1));
         try
         {
-            discovery = new UdpClient(DiscoveryPort);
+            discovery = new UdpClient(discoveryPort);
             _ = Task.Run(() => Listen(stop.Token));
         }
         catch (SocketException) { }
@@ -59,6 +62,11 @@ internal sealed class LanTransfer : IDisposable
         return new(bytes);
     }
 
+    // Both peers know the pair secret. Bind the handshake to the transfer direction
+    // so a machine hearing its own broadcast cannot acknowledge it as the recipient.
+    private static byte[] DirectionKey(byte[] pairKey, Guid sender, Guid recipient) =>
+        HMACSHA256.HashData(pairKey.AsSpan(), [..sender.ToByteArray(), ..recipient.ToByteArray()]);
+
     private static byte[] Mac(byte[] key, byte role, byte[] body) =>
         HMACSHA256.HashData(key, new byte[] { role }.Concat(body).ToArray());
 
@@ -72,7 +80,7 @@ internal sealed class LanTransfer : IDisposable
             var hash = SHA256.HashData(item.Data);
             var broadcasts = Interfaces().Select(n => Broadcast(n.Address, n.Mask)).Distinct().ToArray();
             if (broadcasts.Length == 0) return item;
-            var results = await Task.WhenAll(ids.Select(id => Push(item.Data, hash, trusted[id], broadcasts, ct)));
+            var results = await Task.WhenAll(ids.Select(id => Push(item.Data, hash, DirectionKey(trusted[id], self, id), broadcasts, ct)));
             ct.ThrowIfCancellationRequested();
             for (int i = 0; i < ids.Length; i++)
                 if (!results[i]) retryAfter[ids[i]] = Environment.TickCount64 + 10_000;
@@ -83,7 +91,7 @@ internal sealed class LanTransfer : IDisposable
         return item;
     }
 
-    private static async Task<bool> Push(byte[] data, byte[] hash, byte[] key, IPAddress[] destinations, CancellationToken ct)
+    private async Task<bool> Push(byte[] data, byte[] hash, byte[] key, IPAddress[] destinations, CancellationToken ct)
     {
         using var listener = new TcpListener(IPAddress.Any, 0);
         using var discover = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -102,7 +110,7 @@ internal sealed class LanTransfer : IDisposable
             using var udp = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = true };
             foreach (var address in destinations)
             {
-                try { await udp.SendAsync(packet, new IPEndPoint(address, DiscoveryPort), discover.Token); }
+                try { await udp.SendAsync(packet, new IPEndPoint(address, discoveryPort), discover.Token); }
                 catch (SocketException) { } // A disconnected VPN adapter must not hide an active LAN.
             }
             using var client = await listener.AcceptTcpClientAsync(discover.Token);
@@ -133,8 +141,9 @@ internal sealed class LanTransfer : IDisposable
                 var time = BinaryPrimitives.ReadInt64BigEndian(body.AsSpan(26));
                 var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 if (time < now-60 || time > now+60) continue;
-                foreach (var (id,key) in peers)
+                foreach (var (id,pairKey) in peers)
                 {
+                    var key = DirectionKey(pairKey, id, device);
                     if (!CryptographicOperations.FixedTimeEquals(bytes.AsSpan(70), Mac(key,0,body))) continue;
                     if (lastChallenge.TryGetValue(id, out var last) && last.AsSpan().SequenceEqual(body)) break;
                     if (!Interfaces().Any(n => Broadcast(n.Address,n.Mask).Equals(Broadcast(packet.RemoteEndPoint.Address,n.Mask)))) break;

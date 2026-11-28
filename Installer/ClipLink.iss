@@ -1,7 +1,7 @@
 [Setup]
 AppId={{2B9A9C06-D1B2-4166-8821-68E7A23BDA7D}
 AppName=ClipLink
-AppVersion=0.3.0
+AppVersion=0.3.1
 DefaultDirName={localappdata}\Programs\ClipLink
 DefaultGroupName=ClipLink
 PrivilegesRequired=lowest

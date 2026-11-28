@@ -14,11 +14,20 @@ static class LanChecks
         Directory.CreateDirectory(path);
         try
         {
-            using var receiver = new LanTransfer(b.Id, Path.Combine(path,"receiver"));
-            using var sender = new LanTransfer(a.Id, Path.Combine(path,"sender"));
-            sender.SetPeers(new() { [b.Id] = Crypto.LanKey(firstKey,b,a.Id) });
+            using var portProbe = new System.Net.Sockets.UdpClient(0);
+            int port = ((System.Net.IPEndPoint)portProbe.Client.LocalEndPoint!).Port;
+            portProbe.Close();
             var content = RandomNumberGenerator.GetBytes(512*1024);
             var item = Crypto.Encrypt(firstKey,a.Id,content,[a,b]);
+            using (var alone = new LanTransfer(a.Id, Path.Combine(path,"alone"), port))
+            {
+                alone.SetPeers(new() { [b.Id] = Crypto.LanKey(firstKey,b,a.Id) });
+                var reflected = await alone.Prepare(item,a.Id,CancellationToken.None);
+                if (LanTransfer.IsMarker(reflected.Data)) throw new Exception("Sender acknowledged its own broadcast.");
+            }
+            using var receiver = new LanTransfer(b.Id, Path.Combine(path,"receiver"), port);
+            using var sender = new LanTransfer(a.Id, Path.Combine(path,"sender"), port);
+            sender.SetPeers(new() { [b.Id] = Crypto.LanKey(firstKey,b,a.Id) });
             receiver.SetPeers(new() { [a.Id] = Crypto.LanKey(secondKey,a,b.Id) });
             var clock = Stopwatch.StartNew();
             var marker = await sender.Prepare(item,a.Id,CancellationToken.None);
