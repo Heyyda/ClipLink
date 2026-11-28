@@ -74,6 +74,9 @@ sealed class Connection : IDisposable
 
     public async Task<State> State(CancellationToken ct) => (await http.GetFromJsonAsync<State>("state", ct))!;
 
+    internal static Device[] OnlineAudience(State state, Guid self, Func<Device, bool> trusted) =>
+        state.Devices.Where(d => d.Approved && (d.Online || d.Id == self) && trusted(d)).ToArray();
+
     public async Task<(bool Unchanged, Delivery? Item, bool Pending)> Latest(Guid? known, CancellationToken ct)
     {
         using var response = await transfers.GetAsync(known.HasValue ? $"latest?known={known}" : "latest", ct);

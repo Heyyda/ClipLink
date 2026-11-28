@@ -39,6 +39,7 @@ sealed class MainWindow : Form
     private readonly TextBox password = new() { Width = 345, UseSystemPasswordChar = true, AccessibleName = "Пароль" };
     private readonly TextBox deviceName = new() { Text = Environment.MachineName, Width = 345, AccessibleName = "Имя устройства" };
     private readonly Label status = new() { AutoSize = true, MaximumSize = new Size(345, 0) };
+    private readonly Label onlineSummary = new() { AutoSize = true, MaximumSize = new Size(345, 0), ForeColor = Color.Teal };
     private readonly ListBox devices = new() { Width = 345, Height = 115, AccessibleName = "Устройства" };
     private readonly CheckBox startup = new() { AutoSize = true, Text = "Запускать при входе в Windows" };
     private readonly FlowLayoutPanel signIn = Panel();
@@ -62,6 +63,8 @@ sealed class MainWindow : Form
     private readonly Label received = new() { Text = "Пока пусто", AutoSize = true, MaximumSize = new Size(345, 0) };
     private byte[]? cachedContent;
     private DateTimeOffset deadline;
+    private TransferJournal? journal;
+    private readonly FlowLayoutPanel settingsPanel = Panel();
     private bool working;
     private bool connected;
     private bool exiting;
@@ -138,18 +141,32 @@ sealed class MainWindow : Form
         signIn.Controls.Add(customServer);
         signIn.Controls.Add(serverField);
 
-        account.Controls.Add(Heading("Общий буфер"));
+        account.Controls.Add(Heading("Последний фрагмент"));
         account.Controls.Add(received);
         received.ForeColor = Color.Teal;
         account.Controls.Add(Heading("Мои устройства"));
+        account.Controls.Add(onlineSummary);
         account.Controls.Add(devices);
         pair = Button("Сверить код", Pair);
-        revoke = Button("Отвязать", Revoke);
-        account.Controls.Add(Row(pair, revoke));
+        revoke = Button("Отвязать выбранное устройство", Revoke);
+        account.Controls.Add(pair);
+        var settingsButton = Button("Настройки", () => {
+            settingsPanel.Visible = !settingsPanel.Visible;
+            SelectDevice();
+            return Task.CompletedTask;
+        });
+        account.Controls.Add(Row(Button("Журнал передач", () => {
+            journal?.Show(this);
+            return Task.CompletedTask;
+        }), settingsButton));
+        account.Controls.Add(settingsPanel);
+        settingsPanel.Visible = false;
+        settingsPanel.Controls.Add(Button("Горячие клавиши…", () => { ConfigureKeys(); return Task.CompletedTask; }));
+        settingsPanel.Controls.Add(revoke);
         account.Controls.Add(new Label { AutoSize = true, Text = "Alt+C — отправить · Alt+V — вставить", Name = "shortcuts" });
-        account.Controls.Add(startup);
+        settingsPanel.Controls.Add(startup);
         startup.CheckedChanged += (_, _) => ChangeStartup();
-        account.Controls.Add(Button("Выйти из аккаунта", SignOut));
+        settingsPanel.Controls.Add(Button("Выйти из аккаунта", SignOut));
         devices.SelectedIndexChanged += (_, _) => SelectDevice();
         var peerMenu = new ContextMenuStrip();
         peerMenu.Items.Add("Показать код связи", null, (_, _) =>
@@ -293,6 +310,7 @@ sealed class MainWindow : Form
             key.ImportPkcs8PrivateKey(current.PrivateKey, out _);
             connection = new Connection(current.Address, current.Session.Token);
             session = new();
+            journal = new TransferJournal(current.Session.Device);
             lan = new LanTransfer(current.Session.Device);
             BindKeys();
             _ = Watch(connection, session.Token);
@@ -318,6 +336,9 @@ sealed class MainWindow : Form
             {
                 if (ct.IsCancellationRequested) return;
                 connected = false;
+                roster = roster.Select(d => d with { Online = false }).ToArray();
+                UpdateDevices();
+                onlineSummary.Text = "Ожидаем подключения";
                 lanPeers = [];
                 lan?.SetPeers(new());
                 if (error is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized })
@@ -382,15 +403,27 @@ sealed class MainWindow : Form
             if (sender is null) return null;
 
             bool direct = LanTransfer.IsMarker(item.Data);
-            if (direct)
-                item = item with { Data = lan?.Resolve(item.Data) ?? throw new IOException("Повторите отправку фрагмента.") };
-            cachedContent = Crypto.Decrypt(key, current.Session.Device, sender, item);
+            try
+            {
+                if (direct)
+                    item = item with { Data = lan?.Resolve(item.Data) ?? throw new IOException("Повторите отправку фрагмента.") };
+                cachedContent = Crypto.Decrypt(key, current.Session.Device, sender, item);
+            }
+            catch (Exception e) when (e is CryptographicException or IOException or UnauthorizedAccessException)
+            {
+                journal?.Add(new(item.Id, DateTimeOffset.Now, "Получение", sender.Name, "—", null,
+                    direct ? "Локальная сеть" : "VPS", "Ошибка получения"));
+                throw;
+            }
             cachedId = item.Id;
             deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(item.SecondsLeft, 0, 600));
             if (sender.Id != current.Session.Device && cachedContent.Length > 0 && deadline > DateTimeOffset.UtcNow)
             {
                 var kind = cachedContent[0] == 2 ? "Изображение" : "Текст";
-                received.Text = $"{kind} с «{sender.Name}» · {(direct ? "локальная сеть" : "через сервер")} · Alt+{pasteKey} для вставки";
+                var route = direct ? "Локальная сеть" : "VPS";
+                var now = DateTimeOffset.Now;
+                received.Text = $"{kind} с «{sender.Name}»\n{now:HH:mm} · {route} · Готово к вставке: Alt+{pasteKey}";
+                journal?.Add(new(item.Id, now, "Получение", sender.Name, kind, cachedContent.Length - 1, route, "Готово к вставке"));
                 if (notified != item.Id && !forPaste)
                     tray.ShowBalloonTip(3500, "ClipLink · Можно вставлять", received.Text, ToolTipIcon.Info);
                 notified = item.Id;
@@ -415,6 +448,8 @@ sealed class MainWindow : Form
 
     private void UpdateDevices()
     {
+        var count = roster.Count(d => d.Id != profile?.Session.Device && d.Online && d.Approved && IsTrusted(d));
+        onlineSummary.Text = count == 0 ? "Нет подтверждённых получателей в сети" : $"Получателей в сети: {count} · Отправка всем";
         var selected = (devices.SelectedItem as DeviceRow)?.Device.Id;
         var rows = roster.Select(d => new DeviceRow(d, Describe(d))).ToArray();
         if (devices.Items.Cast<DeviceRow>().SequenceEqual(rows)) return;
@@ -541,6 +576,8 @@ sealed class MainWindow : Form
         hotkeys.Clear();
         connected = false;
         roster = [];
+        journal = null;
+        settingsPanel.Visible = false;
         ownLatest = null;
         notified = null;
         UpdateDevices();
@@ -571,25 +608,35 @@ sealed class MainWindow : Form
                     ct.ThrowIfCancellationRequested();
                     screenshot = WindowsClipboard.CaptureImage(capture);
                 }
-                if (!connected)
-                {
-                    var snapshot = await client.State(ct);
-                    ct.ThrowIfCancellationRequested();
-                    roster = snapshot.Devices;
-                }
-                var peers = roster.Where(d => d.Approved && IsTrusted(d)).ToArray();
-                if (peers.Length < 2 || !peers.Any(d => d.Id == current.Session.Device))
-                    throw new InvalidOperationException("Сначала подтвердите связь на обоих устройствах.");
                 var content = screenshot ?? await WindowsClipboard.Copy(target, ct);
+                var snapshot = await client.State(ct);
                 ct.ThrowIfCancellationRequested();
+                roster = snapshot.Devices;
+                UpdateDevices();
+                var peers = Connection.OnlineAudience(snapshot, current.Session.Device, IsTrusted);
+                var recipients = peers.Where(d => d.Id != current.Session.Device).ToArray();
+                if (recipients.Length == 0 || !peers.Any(d => d.Id == current.Session.Device))
+                {
+                    journal?.Add(new(Guid.NewGuid(), DateTimeOffset.Now, "Отправка", "—",
+                        content[0] == 2 ? "Изображение" : "Текст", content.Length - 1, "—", "Нет получателей"));
+                    throw new InvalidOperationException("Нет подтверждённых устройств в сети. Откройте ClipLink на другом компьютере и проверьте связь.");
+                }
                 var item = Crypto.Encrypt(key!, current.Session.Device, content, peers);
                 ShowStatus("Отправка фрагмента…");
                 ownLatest = item.Id;
                 var prepared = lan?.Prepare(item, current.Session.Device, ct);
-                await client.Publish(item, ct, prepared);
+                var names = string.Join(", ", recipients.Select(d => d.Name));
+                var kind = content[0] == 2 ? "Изображение" : "Текст";
+                try { await client.Publish(item, ct, prepared); }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    journal?.Add(new(item.Id, DateTimeOffset.Now, "Отправка", names, kind, content.Length - 1, "—", "Ошибка отправки"));
+                    throw;
+                }
                 ct.ThrowIfCancellationRequested();
-                ShowStatus(prepared != null && LanTransfer.IsMarker((await prepared).Data)
-                    ? "Отправлено по локальной сети." : "Отправлено через сервер.");
+                var route = prepared != null && LanTransfer.IsMarker((await prepared).Data) ? "Локальная сеть" : "VPS";
+                journal?.Add(new(item.Id, DateTimeOffset.Now, "Отправка", names, kind, content.Length - 1, route, "Отправлено"));
+                ShowStatus($"Отправлено · {route} → {names}");
             }
             else
             {
