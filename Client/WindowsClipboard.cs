@@ -24,6 +24,7 @@ sealed class Hotkeys : NativeWindow, IDisposable
         if (Handle == IntPtr.Zero) return;
         UnregisterHotKey(Handle, 1);
         UnregisterHotKey(Handle, 2);
+        UnregisterHotKey(Handle, 3);
     }
 
     protected override void WndProc(ref Message message)
@@ -88,12 +89,7 @@ static class WindowsClipboard
         {
             using var image = Clipboard.GetImage();
             if (image is null) throw new InvalidOperationException("Изображение недоступно.");
-            ValidateDimensions(image.Width, image.Height);
-            using var stream = new MemoryStream();
-            stream.WriteByte(2);
-            image.Save(stream, ImageFormat.Png);
-            if (stream.Length > Limits.Content) throw new InvalidOperationException("Изображение больше 8 МиБ.");
-            return stream.ToArray();
+            return EncodeImage(image);
         }
         if (Clipboard.ContainsText())
         {
@@ -108,6 +104,28 @@ static class WindowsClipboard
         throw new InvalidOperationException("Можно отправить обычный текст или изображение из буфера.");
     }
 
+    internal static byte[] CaptureImage(Image image)
+    {
+        var bytes = EncodeImage(image);
+        var data = new DataObject();
+        data.SetImage(image);
+        data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(new byte[4]));
+        Clipboard.SetDataObject(data, true, 5, 20);
+        return bytes;
+    }
+
+    private static byte[] EncodeImage(Image image)
+    {
+        ValidateDimensions(image.Width, image.Height);
+        using var stream = new MemoryStream();
+        stream.WriteByte(2);
+        image.Save(stream, ImageFormat.Png);
+        if (stream.Length > Limits.Content) throw new InvalidOperationException("Изображение больше 8 МиБ.");
+        return stream.ToArray();
+    }
+
+    internal static bool IsDown(Keys key) => (GetAsyncKeyState((int)key) & 0x8000) != 0;
+
     private static Bitmap ImageFrom(byte[] content)
     {
         if (content.Length < 25 || !content.AsSpan(1, 8).SequenceEqual(new byte[] {137, 80, 78, 71, 13, 10, 26, 10}) ||
@@ -120,7 +138,7 @@ static class WindowsClipboard
         return new Bitmap(image);
     }
 
-    private static void ValidateDimensions(int width, int height)
+    internal static void ValidateDimensions(int width, int height)
     {
         if (width <= 0 || height <= 0 || (long)width * height > 24_000_000)
             throw new InvalidOperationException("Изображение должно быть не больше 24 мегапикселей.");

@@ -57,6 +57,7 @@ sealed class MainWindow : Form
     private Guid? cachedId;
     private Guid? ownLatest;
     private Guid? notified;
+    private Keys captureKey = Keys.X;
     private Keys pasteKey = Keys.V;
     private readonly Label received = new() { Text = "Пока пусто", AutoSize = true, MaximumSize = new Size(345, 0) };
     private byte[]? cachedContent;
@@ -560,8 +561,16 @@ sealed class MainWindow : Form
         working = true;
         try
         {
-            if (id == 1)
+            if (id is 1 or 3)
             {
+                byte[]? screenshot = null;
+                if (id == 3)
+                {
+                    using var capture = ScreenSelection.SelectArea(captureKey, ct);
+                    if (capture is null) return;
+                    ct.ThrowIfCancellationRequested();
+                    screenshot = WindowsClipboard.CaptureImage(capture);
+                }
                 if (!connected)
                 {
                     var snapshot = await client.State(ct);
@@ -571,7 +580,7 @@ sealed class MainWindow : Form
                 var peers = roster.Where(d => d.Approved && IsTrusted(d)).ToArray();
                 if (peers.Length < 2 || !peers.Any(d => d.Id == current.Session.Device))
                     throw new InvalidOperationException("Сначала подтвердите связь на обоих устройствах.");
-                var content = await WindowsClipboard.Copy(target, ct);
+                var content = screenshot ?? await WindowsClipboard.Copy(target, ct);
                 ct.ThrowIfCancellationRequested();
                 var item = Crypto.Encrypt(key!, current.Session.Device, content, peers);
                 ShowStatus("Отправка фрагмента…");
@@ -675,37 +684,48 @@ sealed class MainWindow : Form
         using var settings = Registry.CurrentUser.OpenSubKey(@"Software\ClipLink");
         var copy = ReadKey(settings, "Copy", Keys.C);
         var paste = ReadKey(settings, "Paste", Keys.V);
+        captureKey = ReadKey(settings, "Capture", FreeCaptureKey(copy, paste));
         pasteKey = paste;
-        account.Controls["shortcuts"]!.Text = $"Alt+{copy} — отправить · Alt+{paste} — вставить";
+        account.Controls["shortcuts"]!.Text = $"Alt+{copy} — отправить · Alt+{paste} — вставить\nAlt+{captureKey} — выделить область экрана";
         if (session is null) return;
+        hotkeys.Clear();
         var copyBound = hotkeys.Bind(1, copy);
         var pasteBound = hotkeys.Bind(2, paste);
-        if (!copyBound || !pasteBound)
+        var captureBound = hotkeys.Bind(3, captureKey);
+        if (!copyBound || !pasteBound || !captureBound)
             ShowStatus("Горячая клавиша занята. Выберите замену в меню значка.", true);
     }
 
     private static Keys ReadKey(RegistryKey? settings, string name, Keys fallback) =>
         settings?.GetValue(name) is int key && key is >= (int)Keys.A and <= (int)Keys.Z ? (Keys)key : fallback;
 
+    private static Keys FreeCaptureKey(Keys copy, Keys paste) =>
+        new[] { Keys.X, Keys.S, Keys.Z }.First(k => k != copy && k != paste);
+
     private void ConfigureKeys()
     {
-        using var dialog = new Form { Text = "Горячие клавиши", ClientSize = new Size(290, 155),
+        using var dialog = new Form { Text = "Горячие клавиши", ClientSize = new Size(290, 245),
             StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false, MinimizeBox = false };
         using var settings = Registry.CurrentUser.CreateSubKey(@"Software\ClipLink");
-        var copy = KeyPicker(ReadKey(settings, "Copy", Keys.C));
-        var paste = KeyPicker(ReadKey(settings, "Paste", Keys.V));
+        var currentCopy = ReadKey(settings, "Copy", Keys.C);
+        var currentPaste = ReadKey(settings, "Paste", Keys.V);
+        var copy = KeyPicker(currentCopy);
+        var paste = KeyPicker(currentPaste);
+        var capture = KeyPicker(ReadKey(settings, "Capture", FreeCaptureKey(currentCopy, currentPaste)));
         var panel = Panel();
         panel.Padding = new Padding(8);
         dialog.Controls.Add(panel);
         AddField(panel, "Копирование · Alt +", copy);
         AddField(panel, "Вставка · Alt +", paste);
+        AddField(panel, "Снимок области · Alt +", capture);
         panel.Controls.Add(Button("Сохранить", () =>
         {
-            if (copy.SelectedIndex == paste.SelectedIndex)
+            if (new[] { copy.SelectedIndex, paste.SelectedIndex, capture.SelectedIndex }.Distinct().Count() != 3)
                 MessageBox.Show(dialog, "Выберите разные клавиши.");
             else
             {
+                settings.SetValue("Capture", (int)Keys.A + capture.SelectedIndex);
                 settings.SetValue("Copy", (int)Keys.A + copy.SelectedIndex);
                 settings.SetValue("Paste", (int)Keys.A + paste.SelectedIndex);
                 BindKeys();
