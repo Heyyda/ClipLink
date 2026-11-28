@@ -16,7 +16,7 @@ sealed class Hotkeys : NativeWindow, IDisposable
     public bool Bind(int id, Keys key)
     {
         UnregisterHotKey(Handle, id);
-        return RegisterHotKey(Handle, id, AltWithoutRepeat, (uint)key);
+        return RegisterHotKey(Handle, id, AltWithoutRepeat | (id == 4 ? 4u : 0u), (uint)key);
     }
 
     public void Clear()
@@ -25,6 +25,7 @@ sealed class Hotkeys : NativeWindow, IDisposable
         UnregisterHotKey(Handle, 1);
         UnregisterHotKey(Handle, 2);
         UnregisterHotKey(Handle, 3);
+        UnregisterHotKey(Handle, 4);
     }
 
     protected override void WndProc(ref Message message)
@@ -126,7 +127,15 @@ static class WindowsClipboard
 
     internal static bool IsDown(Keys key) => (GetAsyncKeyState((int)key) & 0x8000) != 0;
 
-    private static Bitmap ImageFrom(byte[] content)
+    internal static void SetPrivateText(string value)
+    {
+        var data = new DataObject();
+        data.SetText(value);
+        data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(new byte[4]));
+        Clipboard.SetDataObject(data, true, 5, 20);
+    }
+
+    internal static Bitmap ImageFrom(byte[] content)
     {
         if (content.Length < 25 || !content.AsSpan(1, 8).SequenceEqual(new byte[] {137, 80, 78, 71, 13, 10, 26, 10}) ||
             !content.AsSpan(13, 4).SequenceEqual("IHDR"u8))
@@ -149,7 +158,7 @@ static class WindowsClipboard
         for (var attempt = 0; attempt < 100; attempt++)
         {
             ct.ThrowIfCancellationRequested();
-            if ((GetAsyncKeyState(0x12) & 0x8000) == 0) return;
+            if (!IsDown(Keys.Menu) && !IsDown(Keys.ShiftKey)) return;
             await Task.Delay(15, ct);
         }
         throw new InvalidOperationException("Отпустите клавишу Alt и повторите.");

@@ -5,6 +5,8 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using ClipLink;
 
+if (args is ["--channel", var address]) { await ChannelChecks.Run(address); return; }
+
 if (args is ["--lan"])
 {
     await LanChecks.Run();

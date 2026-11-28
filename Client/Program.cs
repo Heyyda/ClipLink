@@ -44,7 +44,8 @@ sealed class MainWindow : Form
     private readonly CheckBox startup = new() { AutoSize = true, Text = "Запускать при входе в Windows" };
     private readonly FlowLayoutPanel signIn = Panel();
     private readonly FlowLayoutPanel account = Panel();
-    private readonly FlowLayoutPanel layout = Panel();
+    private readonly System.Windows.Forms.Panel viewport = new() { Dock = DockStyle.Fill, AutoScroll = true };
+    private readonly TableLayoutPanel layout = new() { ColumnCount = 1, AutoSize = true, Dock = DockStyle.Top };
     private readonly NotifyIcon tray = new() { Icon = SystemIcons.Application, Text = "ClipLink", Visible = true };
     private readonly Hotkeys hotkeys = new();
     private readonly SemaphoreSlim latestGate = new(1);
@@ -63,6 +64,8 @@ sealed class MainWindow : Form
     private readonly Label received = new() { Text = "Пока пусто", AutoSize = true, MaximumSize = new Size(345, 0) };
     private byte[]? cachedContent;
     private DateTimeOffset deadline;
+    private readonly Button channelButton;
+    private ChannelWindow? channel;
     private TransferJournal? journal;
     private readonly FlowLayoutPanel settingsPanel = Panel();
     private bool working;
@@ -90,23 +93,23 @@ sealed class MainWindow : Form
         Text = "ClipLink";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
         tray.Icon = Icon;
-        Font = new Font("Segoe UI", 10);
-        ClientSize = new Size(446, 570);
-        MinimumSize = new Size(460, 600);
+        Font = new Font("Segoe UI", 9);
+        ClientSize = new Size(440, 470);
+        MinimumSize = new Size(392, 440);
         BackColor = Color.FromArgb(240, 245, 245);
         ForeColor = Color.FromArgb(28, 52, 56);
         StartPosition = FormStartPosition.CenterScreen;
-        layout.Dock = DockStyle.Fill;
-        layout.AutoScroll = true;
-        layout.Padding = new Padding(20);
-        Controls.Add(layout);
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+        layout.Padding = new Padding(14);
+        viewport.Controls.Add(layout);
+        Controls.Add(viewport);
         var header = Panel();
-        header.MinimumSize = new Size(394, 0);
-        header.Padding = new Padding(14, 9, 14, 12);
+        header.Margin = new Padding(0, 0, 0, 3);
+        header.Padding = new Padding(12, 6, 12, 7);
         header.BackColor = Color.FromArgb(21, 66, 71);
         header.ForeColor = Color.White;
-        header.Controls.Add(new Label { Text = "ClipLink", AutoSize = true, Font = new Font(Font.FontFamily, 21, FontStyle.Bold) });
-        header.Controls.Add(new Label { Text = "Общий буфер ваших компьютеров", AutoSize = true });
+        header.Controls.Add(new Label { Text = "ClipLink", AutoSize = true, Font = new Font(Font.FontFamily, 16, FontStyle.Bold) });
+
         layout.Controls.Add(header);
         status.Margin = new Padding(5, 8, 0, 8);
         status.Visible = false;
@@ -120,8 +123,8 @@ sealed class MainWindow : Form
         foreach (var card in new[] { signIn, account })
         {
             card.BackColor = Color.White;
-            card.MinimumSize = new Size(394, 0);
-            card.Padding = new Padding(15);
+            card.Margin = new Padding(0);
+            card.Padding = new Padding(12);
         }
         signIn.Controls.Add(Heading("Вход в аккаунт"));
         AddField(signIn, "Логин", login);
@@ -141,7 +144,9 @@ sealed class MainWindow : Form
         signIn.Controls.Add(customServer);
         signIn.Controls.Add(serverField);
 
-        account.Controls.Add(Heading("Последний фрагмент"));
+        channelButton = Button("Каналы…", () => { OpenChannel(); return Task.CompletedTask; });
+        account.Controls.Add(Row(Heading("Личный буфер"), channelButton));
+        devices.Height = 85;
         account.Controls.Add(received);
         received.ForeColor = Color.Teal;
         account.Controls.Add(Heading("Мои устройства"));
@@ -180,6 +185,7 @@ sealed class MainWindow : Form
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Открыть ClipLink", null, (_, _) => OpenWindow());
+        menu.Items.Add("Каналы…", null, (_, _) => OpenChannel());
         menu.Items.Add("Горячие клавиши…", null, (_, _) => ConfigureKeys());
         menu.Items.Add("Обновления…", null, async (_, _) => { OpenWindow(); await CheckUpdate(true); });
         menu.Items.Add("Выход", null, (_, _) => { exiting = true; Close(); });
@@ -203,6 +209,25 @@ sealed class MainWindow : Form
             updateTimer.Start();
             _ = CheckUpdate(false);
         };
+        void FitWidth()
+        {
+            int width = Math.Max(120, viewport.ClientSize.Width - layout.Padding.Horizontal);
+            foreach (var card in new[] { header, signIn, account })
+            {
+                card.MaximumSize = new Size(width, 0);
+                card.MinimumSize = new Size(width, 0);
+            }
+            int inner = Math.Max(100, width - account.Padding.Horizontal - devices.Margin.Horizontal - 4);
+            foreach (Control input in new Control[]{devices, login, password, deviceName, address}) input.Width = inner;
+            foreach (Control label in new Control[]{status,received,onlineSummary,account.Controls["shortcuts"]!})
+                label.MaximumSize = new Size(inner,0);
+            foreach (var card in new[]{account,signIn,settingsPanel})
+                foreach (var row in card.Controls.OfType<FlowLayoutPanel>().Where(p=>p.FlowDirection==FlowDirection.LeftToRight))
+                    row.MaximumSize = new Size(inner,0);
+        }
+        viewport.ClientSizeChanged += (_,_) => FitWidth();
+        Shown += (_,_) => FitWidth();
+        FitWidth();
         ResumeLayout(true);
     }
 
@@ -231,6 +256,8 @@ sealed class MainWindow : Form
     {
         var row = Panel();
         row.FlowDirection = FlowDirection.LeftToRight;
+        row.WrapContents = true;
+        row.Margin = new Padding(0,2,0,2);
         row.Controls.AddRange(controls);
         return row;
     }
@@ -242,16 +269,17 @@ sealed class MainWindow : Form
     }
 
     private Label Heading(string title) => new() { Text = title, AutoSize = true,
-        Margin = new Padding(2, 7, 2, 5), Font = new Font(Font.FontFamily, 13, FontStyle.Bold) };
+        Margin = new Padding(2, 7, 2, 5), Font = new Font(Font.FontFamily, 11, FontStyle.Bold) };
 
     private static Button Button(string label, Func<Task> action)
     {
-        var button = new Button { AutoSize = true, Text = label };
+        var button = new Button { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(2), Text = label };
         button.FlatStyle = FlatStyle.Flat;
         button.FlatAppearance.BorderSize = 0;
         button.BackColor = Color.FromArgb(224, 239, 236);
         button.ForeColor = Color.FromArgb(16, 77, 73);
-        button.Padding = new Padding(6, 2, 6, 2);
+        button.Padding = new Padding(4, 0, 4, 0);
         if (label is "Войти" or "Сверить код" or "Сохранить")
         {
             button.BackColor = Color.FromArgb(22, 103, 95);
@@ -561,8 +589,30 @@ sealed class MainWindow : Form
         ShowAccount();
     }
 
+    private void OpenChannel()
+    {
+        if (connection is null || profile is null) { OpenWindow(); ShowStatus("Войдите в аккаунт для доступа к каналам."); return; }
+        channel ??= new ChannelWindow(connection, profile.Session.Device,
+            message => {
+                channelButton.Text = "Каналы · новое";
+                tray.ShowBalloonTip(3500, "ClipLink · Канал", message, ToolTipIcon.Info);
+            }, () => working, profile.ChannelInvites ?? [], code => {
+                if (profile == null) return;
+                var updated = profile with { ChannelInvites = new[]{code}.Concat(profile.ChannelInvites ?? []).Distinct().Take(32).ToArray() };
+                Profiles.Save(updated);
+                profile = updated;
+            });
+        channelButton.Text = "Каналы…";
+        channel.Show();
+        if(channel.WindowState == FormWindowState.Minimized) channel.WindowState = FormWindowState.Normal;
+        channel.Activate();
+    }
+
     private void StopSession()
     {
+        channel?.Dispose();
+        channel = null;
+        channelButton.Text = "Каналы…";
         session?.Cancel();
         session?.Dispose();
         session = null;
@@ -598,7 +648,12 @@ sealed class MainWindow : Form
         working = true;
         try
         {
-            if (id is 1 or 3)
+            if (id == 4)
+            {
+                if (channel is null) throw new InvalidOperationException("Откройте «Каналы» и выберите адресата.");
+                await channel.SendSelection(target);
+            }
+            else if (id is 1 or 3)
             {
                 byte[]? screenshot = null;
                 if (id == 3)
@@ -739,6 +794,8 @@ sealed class MainWindow : Form
         var copyBound = hotkeys.Bind(1, copy);
         var pasteBound = hotkeys.Bind(2, paste);
         var captureBound = hotkeys.Bind(3, captureKey);
+        bool channelBound = hotkeys.Bind(4, Keys.C);
+        if (!channelBound) ShowStatus("Alt+Shift+C занято другой программой.", true);
         if (!copyBound || !pasteBound || !captureBound)
             ShowStatus("Горячая клавиша занята. Выберите замену в меню значка.", true);
     }

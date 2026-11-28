@@ -14,3 +14,10 @@ public static class Limits
     public const int Request = 12 * 1024 * 1024;
     public const int TransferTimeoutSeconds = 180;
 }
+
+public record ChannelMember(Guid Id, string Name, string PublicKey, string Proof);
+public record ChannelJoin(string Room, ChannelMember Member);
+public record ChannelPoll(string Room, string PublicKey, Guid? Ack);
+public record ChannelMessage(ChannelMember From, Delivery Item);
+public record ChannelSnapshot(ChannelMember[] Members, ChannelMessage? Incoming);
+public record ChannelSend(string Room, string PublicKey, Guid To, string ToKey, Envelope Item);

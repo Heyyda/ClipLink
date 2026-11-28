@@ -110,6 +110,11 @@ sealed class Store
         }
     }
 
+    public bool IsApproved((long Account, Guid Device) who)
+    {
+        lock (gate) return Exists(who, approved: true);
+    }
+
     public State? Read((long Account, Guid Device) who)
     {
         lock (gate)

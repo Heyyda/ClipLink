@@ -7,7 +7,7 @@ using System.Text.Json;
 
 namespace ClipLink;
 
-sealed record Profile(string Address, string Login, Session Session, byte[] PrivateKey, Dictionary<Guid, string> Trusted);
+sealed record Profile(string Address, string Login, Session Session, byte[] PrivateKey, Dictionary<Guid, string> Trusted, string[]? ChannelInvites = null);
 
 static class Profiles
 {
@@ -98,6 +98,19 @@ sealed class Connection : IDisposable
         if (response.StatusCode == HttpStatusCode.BadRequest)
             throw new InvalidOperationException("Фрагмент не принят. Возможно, уже отправлен более новый.");
         response.EnsureSuccessStatusCode();
+    }
+
+    internal async Task ChannelPost<T>(string action, T value, CancellationToken ct)
+    {
+        using var response = await transfers.PostAsJsonAsync("channel/" + action,value,ct);
+        response.EnsureSuccessStatusCode();
+    }
+
+    internal async Task<ChannelSnapshot> ChannelState(ChannelPoll value, CancellationToken ct)
+    {
+        using var response = await transfers.PostAsJsonAsync("channel/poll", value, ct);
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<ChannelSnapshot>(cancellationToken:ct))!;
     }
 
     public async Task Approve(Guid id, CancellationToken ct)

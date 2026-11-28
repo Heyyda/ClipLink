@@ -31,12 +31,24 @@ if (builder.Configuration.GetValue<bool>("CLIPLINK_TRUST_LOOPBACK_PROXY"))
 app.UseRateLimiter();
 app.UseWebSockets(new() { KeepAliveInterval = TimeSpan.FromSeconds(15) });
 var store = new Store(builder.Configuration["CLIPLINK_DB"] ?? "data/cliplink.db");
-using var cleanup = new Timer(_ => store.Sweep(), null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
+var channels = new ChannelHub();
+using var cleanup = new Timer(_ => { store.Sweep(); channels.Sweep(); }, null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
 app.Use(async (c, next) =>
 {
     if ((c.Request.Path == "/register" || c.Request.Path == "/login") &&
         c.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
         limit.MaxRequestBodySize = 8192;
+    if (c.Request.Path.StartsWithSegments("/channel"))
+    {
+        if (Identity(c) is not { } identity || !store.IsApproved(identity))
+        {
+            c.Response.StatusCode = 403;
+            return;
+        }
+        c.Items["channelDevice"] = identity.Device;
+        if (c.Request.Path != "/channel/send" && c.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } body)
+            body.MaxRequestBodySize = 4096;
+    }
     if (HttpMethods.IsPost(c.Request.Method) && c.Request.Path == "/latest" && Identity(c) is null)
     {
         c.Response.StatusCode = 401;
@@ -45,6 +57,10 @@ app.Use(async (c, next) =>
     await next(c);
 });
 
+app.MapPost("/channel/join", (HttpContext c, ChannelJoin join) => channels.Join((Guid)c.Items["channelDevice"]!, join));
+app.MapPost("/channel/poll", (HttpContext c, ChannelPoll query) => channels.Poll((Guid)c.Items["channelDevice"]!, query, false));
+app.MapPost("/channel/leave", (HttpContext c, ChannelPoll query) => channels.Poll((Guid)c.Items["channelDevice"]!, query, true));
+app.MapPost("/channel/send", (HttpContext c, ChannelSend send) => channels.Send((Guid)c.Items["channelDevice"]!, send));
 app.MapGet("/health", () => Results.Ok());
 app.MapPost("/register", (Credentials input) => SignIn(input, true)).RequireRateLimiting("login");
 app.MapPost("/login", (Credentials input) => SignIn(input, false)).RequireRateLimiting("login");
