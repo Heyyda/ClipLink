@@ -43,7 +43,7 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{userprograms}\ClipLink"; Filename: "{app}\ClipLink.exe"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ClipLink"; ValueData: """{app}\ClipLink.exe"" --tray"; Check: RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ClipLink')
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ClipLink"; ValueData: """{app}\ClipLink.exe"" --tray"; Check: StartupEnabled
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ClipLink"; Flags: uninsdeletevalue
 #endif
 
@@ -52,6 +52,11 @@ Filename: "{app}\ClipLink.exe"; Flags: postinstall nowait skipifsilent
 Filename: "{app}\ClipLink.exe"; Flags: nowait skipifnotsilent; Check: IsAppUpdate
 
 [Code]
+function StartupEnabled(): Boolean;
+begin
+  Result := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ClipLink');
+end;
+
 function IsAppUpdate(): Boolean;
 begin
   Result := ExpandConstant('{param:CLIPLINKUPDATE|0}') = '1';
