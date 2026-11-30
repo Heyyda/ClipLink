@@ -1,7 +1,7 @@
 [Setup]
 AppId={{2B9A9C06-D1B2-4166-8821-68E7A23BDA7D}
 AppName=ClipLink
-AppVersion=0.4.0
+AppVersion=0.4.1
 DefaultDirName={localappdata}\Programs\ClipLink
 DefaultGroupName=ClipLink
 PrivilegesRequired=lowest
@@ -14,6 +14,7 @@ Uninstallable=no
 CreateUninstallRegKey=no
 UsePreviousAppDir=no
 #else
+DisableDirPage=no
 OutputBaseFilename=ClipLink-Setup-win-x64
 #endif
 Compression=lzma2
@@ -42,6 +43,7 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{userprograms}\ClipLink"; Filename: "{app}\ClipLink.exe"
 
 [Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ClipLink"; ValueData: """{app}\ClipLink.exe"" --tray"; Check: RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ClipLink')
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ClipLink"; Flags: uninsdeletevalue
 #endif
 
