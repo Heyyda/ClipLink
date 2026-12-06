@@ -19,7 +19,10 @@ internal sealed class LanTransfer : IDisposable
     private readonly object files = new();
     private volatile Dictionary<Guid, byte[]> peers = new();
     private readonly Dictionary<Guid, byte[]> lastChallenge = new();
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid,long> retryAfter = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid,(long Until, int Failures)> retryAfter = new();
+    // Last address that proved to be a peer: also gets a unicast probe where broadcasts are filtered.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid,IPAddress> known = new();
+    private volatile (IPAddress Address, IPAddress Mask)[]? networks;
     private readonly SemaphoreSlim incoming = new(4);
     private readonly UdpClient? discovery;
     private readonly System.Threading.Timer cleanup;
@@ -38,11 +41,21 @@ internal sealed class LanTransfer : IDisposable
             _ = Task.Run(() => Listen(stop.Token));
         }
         catch (SocketException) { }
+        NetworkChange.NetworkAddressChanged += NetworkChanged;
+    }
+
+    // A new network deserves a new attempt for every peer and a fresh list of subnets.
+    private void NetworkChanged(object? sender, EventArgs e)
+    {
+        networks = null;
+        retryAfter.Clear();
     }
 
     public void SetPeers(Dictionary<Guid, byte[]> approved) => peers = approved;
 
-    private static IEnumerable<(IPAddress Address, IPAddress Mask)> Interfaces()
+    private (IPAddress Address, IPAddress Mask)[] Interfaces() => networks ??= ScanInterfaces().ToArray();
+
+    private static IEnumerable<(IPAddress Address, IPAddress Mask)> ScanInterfaces()
     {
         foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
         {
@@ -70,28 +83,47 @@ internal sealed class LanTransfer : IDisposable
     private static byte[] Mac(byte[] key, byte role, byte[] body) =>
         HMACSHA256.HashData(key, new byte[] { role }.Concat(body).ToArray());
 
-    public async Task<Envelope> Prepare(Envelope item, Guid self, CancellationToken ct)
+    // True when every recipient may be reachable directly. Otherwise the relay is used at once.
+    public bool Eligible(Envelope item, Guid self)
     {
         var ids = item.Keys.Keys.Where(id => id != self).ToArray();
         var trusted = peers;
-        if (ids.Length == 0 || ids.Any(id => !trusted.ContainsKey(id) || retryAfter.GetValueOrDefault(id) > Environment.TickCount64)) return item;
+        return ids.Length > 0 && Interfaces().Length > 0 &&
+            ids.All(id => trusted.ContainsKey(id) && retryAfter.GetValueOrDefault(id).Until <= Environment.TickCount64);
+    }
+
+    public async Task<Envelope> Prepare(Envelope item, Guid self, CancellationToken ct)
+    {
+        if (!Eligible(item, self)) return item;
+        var ids = item.Keys.Keys.Where(id => id != self).ToArray();
+        var trusted = peers;
         try
         {
             var hash = SHA256.HashData(item.Data);
             var broadcasts = Interfaces().Select(n => Broadcast(n.Address, n.Mask)).Distinct().ToArray();
-            if (broadcasts.Length == 0) return item;
-            var results = await Task.WhenAll(ids.Select(id => Push(item.Data, hash, DirectionKey(trusted[id], self, id), broadcasts, ct)));
+            // The local copy is written while the peers receive theirs.
+            var saving = Task.Run(() => Save(hash, item.Data), CancellationToken.None);
+            var results = await Task.WhenAll(ids.Select(id => Push(id, item.Data, hash, DirectionKey(trusted[id], self, id),
+                known.TryGetValue(id, out var last) ? [..broadcasts, last] : broadcasts, ct)));
             ct.ThrowIfCancellationRequested();
             for (int i = 0; i < ids.Length; i++)
-                if (!results[i]) retryAfter[ids[i]] = Environment.TickCount64 + 10_000;
-            if (results.All(ok => ok) && Save(hash, item.Data))
+            {
+                if (results[i]) { retryAfter.TryRemove(ids[i], out _); continue; }
+                // A peer on another network should not delay every send: 10 s, 20 s ... up to 5 minutes.
+                int failures = retryAfter.GetValueOrDefault(ids[i]).Failures + 1;
+                retryAfter[ids[i]] = (Environment.TickCount64 + Math.Min(300_000L, 10_000L << Math.Min(failures - 1, 5)), failures);
+            }
+            if (await saving && results.All(ok => ok))
                 return item with { Data = [..Marker, ..hash] };
         }
         catch (Exception e) when (Recoverable(e) && !ct.IsCancellationRequested) { }
         return item;
     }
 
-    private async Task<bool> Push(byte[] data, byte[] hash, byte[] key, IPAddress[] destinations, CancellationToken ct)
+    // At least 1 MB/s on top of a fixed allowance, so large fragments over Wi-Fi do not time out.
+    private static TimeSpan TransferTime(int length) => TimeSpan.FromSeconds(8 + length / (1024 * 1024));
+
+    private async Task<bool> Push(Guid peer, byte[] data, byte[] hash, byte[] key, IPAddress[] destinations, CancellationToken ct)
     {
         using var listener = new TcpListener(IPAddress.Any, 0);
         using var discover = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -115,15 +147,18 @@ internal sealed class LanTransfer : IDisposable
             }
             using var client = await listener.AcceptTcpClientAsync(discover.Token);
             client.NoDelay = true;
+            client.SendBufferSize = 1 << 20;
             using var stream = client.GetStream();
             byte[] proof = new byte[32];
             await stream.ReadExactlyAsync(proof, discover.Token);
             if (!CryptographicOperations.FixedTimeEquals(proof, Mac(key, 1, body))) return false;
             using var transfer = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            transfer.CancelAfter(TimeSpan.FromSeconds(8));
+            transfer.CancelAfter(TransferTime(data.Length));
             await stream.WriteAsync(data, transfer.Token);
             await stream.ReadExactlyAsync(proof, transfer.Token);
-            return CryptographicOperations.FixedTimeEquals(proof, Mac(key, 2, body));
+            if (!CryptographicOperations.FixedTimeEquals(proof, Mac(key, 2, body))) return false;
+            if (client.Client.RemoteEndPoint is IPEndPoint remote) known[peer] = remote.Address.MapToIPv4();
+            return true;
         }
         catch (Exception e) when (Recoverable(e) && !ct.IsCancellationRequested) { return false; }
     }
@@ -149,6 +184,7 @@ internal sealed class LanTransfer : IDisposable
                     if (!Interfaces().Any(n => Broadcast(n.Address,n.Mask).Equals(Broadcast(packet.RemoteEndPoint.Address,n.Mask)))) break;
                     if (!incoming.Wait(0)) break;
                     lastChallenge[id] = body;
+                    known[id] = packet.RemoteEndPoint.Address;
                     _ = Receive(packet.RemoteEndPoint.Address, body, key, ct);
                     break;
                 }
@@ -164,8 +200,8 @@ internal sealed class LanTransfer : IDisposable
             int length = BinaryPrimitives.ReadInt32BigEndian(body.AsSpan(34));
             if (length is < 29 or > Limits.Content + 29) return;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(8));
-            using var client = new TcpClient { NoDelay = true };
+            timeout.CancelAfter(TransferTime(length));
+            using var client = new TcpClient { NoDelay = true, ReceiveBufferSize = 1 << 20 };
             await client.ConnectAsync(address, BinaryPrimitives.ReadUInt16BigEndian(body.AsSpan(24)), timeout.Token);
             using var stream = client.GetStream();
             await stream.WriteAsync(Mac(key,1,body), timeout.Token);
@@ -215,11 +251,9 @@ internal sealed class LanTransfer : IDisposable
             var entries = new DirectoryInfo(directory).GetFiles();
             if (entries.Length >= 128 || entries.Sum(f => f.Length)+data.Length > 64L*1024*1024) return false;
             string temp = path + ".tmp";
-            using (var output = File.Create(temp))
-            {
+            // A 15-minute cache does not need a forced disk flush; a lost file only means "send again".
+            using (var output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
                 output.Write(data);
-                output.Flush(flushToDisk: true);
-            }
             File.Move(temp, path);
             return true;
         }
@@ -230,6 +264,7 @@ internal sealed class LanTransfer : IDisposable
 
     public void Dispose()
     {
+        NetworkChange.NetworkAddressChanged -= NetworkChanged;
         stop.Cancel();
         discovery?.Dispose();
         cleanup.Dispose();

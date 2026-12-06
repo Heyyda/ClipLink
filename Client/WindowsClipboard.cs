@@ -60,9 +60,11 @@ static class WindowsClipboard
             try
             {
                 var copied = GetClipboardSequenceNumber();
-                var result = Read();
-                if (GetClipboardSequenceNumber() == copied) return result;
-                break;
+                var (result, image) = Read();
+                if (GetClipboardSequenceNumber() != copied) { image?.Dispose(); break; }
+                if (result is not null) return result;
+                // Encoding a large bitmap takes a while; the window stays responsive meanwhile.
+                using (image) return await Task.Run(() => EncodeImage(image!), ct);
             }
             catch (ExternalException) { }
         }
@@ -84,13 +86,16 @@ static class WindowsClipboard
         return Shortcut(target, Keys.V);
     }
 
-    private static byte[] Read()
+    // Returns ready bytes, or a bitmap that still needs encoding.
+    private static (byte[]? Bytes, Image? Image) Read()
     {
         if (Clipboard.ContainsImage())
         {
-            using var image = Clipboard.GetImage();
+            // Browsers, Office and the snipping tool already publish PNG: send it as is.
+            if (ClipboardPng() is { } png) return (png, null);
+            var image = Clipboard.GetImage();
             if (image is null) throw new InvalidOperationException("Изображение недоступно.");
-            return EncodeImage(image);
+            return (null, image);
         }
         if (Clipboard.ContainsText())
         {
@@ -100,19 +105,39 @@ static class WindowsClipboard
             var result = new byte[count + 1];
             result[0] = 1;
             Encoding.UTF8.GetBytes(text, result.AsSpan(1));
-            return result;
+            return (result, null);
         }
         throw new InvalidOperationException("Можно отправить обычный текст или изображение из буфера.");
     }
 
-    internal static byte[] CaptureImage(Image image)
+    internal static async Task<byte[]> CaptureImage(Image image)
     {
-        var bytes = EncodeImage(image);
+        ValidateDimensions(image.Width, image.Height);
         var data = new DataObject();
         data.SetImage(image);
         data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(new byte[4]));
+        // Copying renders the bitmap into the clipboard, so encoding may continue on another thread.
         Clipboard.SetDataObject(data, true, 5, 20);
-        return bytes;
+        return await Task.Run(() => EncodeImage(image));
+    }
+
+    private static byte[]? ClipboardPng()
+    {
+        try
+        {
+            if (Clipboard.GetDataObject()?.GetData("PNG") is not MemoryStream stream ||
+                stream.Length is < 33 or >= Limits.Content) return null;
+            var result = new byte[stream.Length + 1];
+            result[0] = 2;
+            stream.Position = 0;
+            stream.ReadExactly(result, 1, (int)stream.Length);
+            if (!result.AsSpan(1, 8).SequenceEqual(new byte[] {137, 80, 78, 71, 13, 10, 26, 10}) ||
+                !result.AsSpan(13, 4).SequenceEqual("IHDR"u8)) return null;
+            ValidateDimensions(BinaryPrimitives.ReadInt32BigEndian(result.AsSpan(17)),
+                BinaryPrimitives.ReadInt32BigEndian(result.AsSpan(21)));
+            return result;
+        }
+        catch (Exception e) when (e is ExternalException or InvalidOperationException or IOException) { return null; }
     }
 
     private static byte[] EncodeImage(Image image)

@@ -7,11 +7,13 @@ sealed class Store
 {
     private readonly object gate = new();
     private readonly SqliteConnection db;
-    private readonly Dictionary<(long, Guid), int> online = new();
+    private readonly Dictionary<(long, Guid), (int All, int Modern)> online = new();
+    private readonly Dictionary<long, uint> rosters = new();
+    private readonly Dictionary<Guid, uint> channels = new();
     private readonly Dictionary<long, TaskCompletionSource> changes = new();
     private readonly Dictionary<long, (Envelope Item, DateTimeOffset Expires)> clipboard = new();
     private readonly Dictionary<long, (Guid Id, Guid Sender, DateTimeOffset Expires)> pending = new();
-    private const int MaximumBufferedBytes = 64 * 1024 * 1024;
+    private const int MaximumBufferedBytes = 48 * 1024 * 1024;
     private const int LifetimeSeconds = 600;
 
     public Store(string path)
@@ -95,7 +97,7 @@ sealed class Store
             add.Transaction = transaction;
             add.ExecuteNonQuery();
             transaction.Commit();
-            Notify(account);
+            Roster(account);
             return (new(device, token), null);
         }
     }
@@ -200,7 +202,8 @@ sealed class Store
                 if (current.Item.Sender == id) clipboard.Remove(who.Account);
                 else current.Item.Keys.Remove(id);
             }
-            Notify(who.Account);
+            channels.Remove(id);
+            Roster(who.Account);
             return true;
         }
     }
@@ -213,20 +216,56 @@ sealed class Store
             using var update = Query("UPDATE devices SET approved=1 WHERE account=$account AND id=$id",
                 ("$account", who.Account), ("$id", id.ToString()));
             if (update.ExecuteNonQuery() == 0) return false;
-            Notify(who.Account);
+            Roster(who.Account);
             return true;
         }
     }
 
-    public void Presence((long Account, Guid Device) who, int delta)
+    public void Presence((long Account, Guid Device) who, int delta, bool modern)
     {
         lock (gate)
         {
-            var count = online.GetValueOrDefault(who) + delta;
-            if (count <= 0) online.Remove(who);
-            else online[who] = count;
-            Notify(who.Account);
+            var (all, current) = online.GetValueOrDefault(who);
+            all += delta;
+            if (modern) current += delta;
+            if (all <= 0) online.Remove(who);
+            else online[who] = (all, Math.Max(0, current));
+            Roster(who.Account);
         }
+    }
+
+    // A compact view of everything a connected client may need to refetch.
+    public Signal? SignalFor((long Account, Guid Device) who)
+    {
+        lock (gate)
+        {
+            if (!Exists(who)) return null;
+            var latest = Current(who.Account)?.Item.Id;
+            bool waiting = latest is null && pending.TryGetValue(who.Account, out var transfer) &&
+                transfer.Expires > DateTimeOffset.UtcNow;
+            return new(rosters.GetValueOrDefault(who.Account), latest, waiting, channels.GetValueOrDefault(who.Device));
+        }
+    }
+
+    // Channel membership spans accounts, so the hub reports devices and the store finds their accounts.
+    public void TouchChannels(IEnumerable<Guid> devices)
+    {
+        lock (gate)
+        {
+            foreach (var device in devices.Distinct())
+            {
+                using var query = Query("SELECT account FROM devices WHERE id=$id", ("$id", device.ToString()));
+                if (query.ExecuteScalar() is not long account) continue;
+                channels[device] = channels.GetValueOrDefault(device) + 1;
+                Notify(account);
+            }
+        }
+    }
+
+    private void Roster(long account)
+    {
+        rosters[account] = rosters.GetValueOrDefault(account) + 1;
+        Notify(account);
     }
 
     public Task Changed(long account)
@@ -245,7 +284,11 @@ sealed class Store
         {
             foreach (var account in clipboard.Keys.ToArray()) Current(account);
             foreach (var account in pending.Where(p => p.Value.Expires <= DateTimeOffset.UtcNow)
-                .Select(p => p.Key).ToArray()) pending.Remove(account);
+                .Select(p => p.Key).ToArray())
+            {
+                pending.Remove(account);
+                Notify(account);
+            }
             foreach (var account in changes.Keys.ToArray())
                 if (!online.Keys.Any(device => device.Item1 == account)) Notify(account);
         }
@@ -269,7 +312,9 @@ sealed class Store
         while (rows.Read())
         {
             var id = Guid.Parse(rows.GetString(0));
-            result.Add(new(id, rows.GetString(1), rows.GetString(2), online.ContainsKey((account, id)), rows.GetBoolean(3)));
+            var presence = online.GetValueOrDefault((account, id));
+            result.Add(new(id, rows.GetString(1), rows.GetString(2), presence.All > 0, rows.GetBoolean(3),
+                presence.Modern > 0 ? Wire.Protocol : 0));
         }
         return result.ToArray();
     }

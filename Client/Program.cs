@@ -34,7 +34,7 @@ static class Program
 
 sealed class MainWindow : Form
 {
-    private readonly TextBox address = new() { Text = "https://162.248.164.225:8443", Width = 345, AccessibleName = "Адрес сервера" };
+    private readonly TextBox address = new() { Text = Profiles.DefaultAddress, Width = 345, AccessibleName = "Адрес сервера" };
     private readonly TextBox login = new() { Width = 345, AccessibleName = "Логин" };
     private readonly TextBox password = new() { Width = 345, UseSystemPasswordChar = true, AccessibleName = "Пароль" };
     private readonly TextBox deviceName = new() { Text = Environment.MachineName, Width = 345, AccessibleName = "Имя устройства" };
@@ -59,6 +59,10 @@ sealed class MainWindow : Form
     private Guid? cachedId;
     private Guid? ownLatest;
     private Guid? notified;
+    // Last server signal. While the event socket is live, it tells exactly what changed.
+    private Signal? lastSignal;
+    private bool live;
+    private CancellationTokenSource? watchCycle;
     private Keys captureKey = Keys.X;
     private Keys pasteKey = Keys.V;
     private readonly Label received = new() { Text = "Пока пусто", AutoSize = true, MaximumSize = new Size(345, 0) };
@@ -199,9 +203,11 @@ sealed class MainWindow : Form
             Hide();
         };
 
-        try { profile = Profiles.Load(); }
+        try { profile = Profiles.Load() is { } saved ? Profiles.Migrate(saved) : null; }
         catch (Exception error) { ShowStatus("Профиль недоступен. Войдите снова. " + error.Message); }
         ShowAccount();
+        SystemEvents.PowerModeChanged += PowerChanged;
+        System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += NetworkAvailability;
         Shown += (_, _) =>
         {
             if (profile is not null) StartSession();
@@ -350,19 +356,49 @@ sealed class MainWindow : Form
         }
     }
 
+    // After sleep or a network change the old socket may be silently dead: reconnect at once.
+    private void PowerChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume) Wake();
+    }
+
+    private void NetworkAvailability(object? sender, System.Net.NetworkInformation.NetworkAvailabilityEventArgs e)
+    {
+        if (e.IsAvailable) Wake();
+    }
+
+    private void Wake()
+    {
+        try
+        {
+            BeginInvoke(() =>
+            {
+                try { watchCycle?.Cancel(); }
+                catch (ObjectDisposedException) { }
+            });
+        }
+        catch (InvalidOperationException) { }
+    }
+
     private async Task Watch(Connection client, CancellationToken ct)
     {
+        int failures = 0;
         while (!ct.IsCancellationRequested)
         {
+            using var cycle = watchCycle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            long started = Environment.TickCount64;
             try
             {
                 ShowStatus("Подключение…");
-                await Refresh(client, ct);
-                await client.Watch(() => Refresh(client, ct), ct);
+                lastSignal = null;
+                await client.Watch(signal => OnSignal(client, signal, cycle.Token), cycle.Token);
             }
             catch (Exception error)
             {
                 if (ct.IsCancellationRequested) return;
+                live = false;
+                lastSignal = null;
+                client.SetWarm(false);
                 connected = false;
                 roster = roster.Select(d => d with { Online = false }).ToArray();
                 UpdateDevices();
@@ -375,18 +411,58 @@ sealed class MainWindow : Form
                     ShowStatus("Устройство отвязано. Войдите снова.");
                     return;
                 }
+                bool woken = cycle.IsCancellationRequested;
+                // A connection that lived a while was healthy; start counting failures again.
+                if (woken || Environment.TickCount64 - started > 60_000) failures = 0;
+                if (woken) continue;
+                failures++;
                 ShowStatus("Связь с сервером потеряна. Переподключение…");
-                try { await Task.Delay(1500, ct); }
-                catch (OperationCanceledException) { return; }
+                // 1, 2, 4 ... 60 seconds with jitter, so a restarted server is not flooded.
+                double seconds = Math.Min(60, Math.Pow(2, failures - 1));
+                if (error is HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests }) seconds = Math.Max(seconds, 30);
+                var delay = TimeSpan.FromSeconds(seconds * (0.8 + Random.Shared.NextDouble() * 0.4));
+                using var pause = watchCycle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                try { await Task.Delay(delay, pause.Token); }
+                catch (OperationCanceledException) { if (ct.IsCancellationRequested) return; failures = 0; }
             }
         }
+    }
+
+    private async Task OnSignal(Connection client, Signal? signal, CancellationToken ct)
+    {
+        if (signal is not { } current)
+        {
+            // An older server: refresh everything as before.
+            await Refresh(client, ct);
+            return;
+        }
+        var previous = lastSignal;
+        lastSignal = current;
+        if (previous?.Roster != current.Roster) await RefreshRoster(client, ct);
+        live = true;
+        if (current.Pending && cachedId != null) ClearCache();
+        await SyncLatest(client, current.Latest, ct);
+        if (previous is { } before && before.Channel != current.Channel) channel?.Poke();
     }
 
     private async Task Refresh(Connection client, CancellationToken ct)
     {
         var snapshot = await client.State(ct);
         ct.ThrowIfCancellationRequested();
-        roster = snapshot.Devices;
+        ApplyRoster(client, snapshot.Devices);
+        await SyncLatest(client, snapshot.Latest, ct);
+    }
+
+    private async Task RefreshRoster(Connection client, CancellationToken ct)
+    {
+        var snapshot = await client.State(ct);
+        ct.ThrowIfCancellationRequested();
+        ApplyRoster(client, snapshot.Devices);
+    }
+
+    private void ApplyRoster(Connection client, Device[] devices)
+    {
+        roster = devices;
         if (lan != null && profile is { } current && key != null)
         {
             var approved = roster.Where(d => d.Id != current.Session.Device && d.Approved && IsTrusted(d)).ToArray();
@@ -397,22 +473,37 @@ sealed class MainWindow : Form
             }
         }
         UpdateDevices();
+        // Full speed only while someone can receive: then a warm HTTP/2 connection waits for Alt+C.
+        client.SetWarm(Recipients().Length > 0);
         if (!connected) ShowStatus("Подключено · " + profile!.Login);
         connected = true;
-        if (snapshot.Latest == ownLatest || snapshot.Latest is null)
+    }
+
+    private Device[] Recipients() => profile is { } current
+        ? roster.Where(d => d.Id != current.Session.Device && d.Online && d.Approved && IsTrusted(d)).ToArray()
+        : [];
+
+    private async Task SyncLatest(Connection client, Guid? latest, CancellationToken ct)
+    {
+        if (latest == ownLatest || latest is null)
         {
-            if (cachedId != snapshot.Latest) ClearCache();
+            if (cachedId != latest) ClearCache();
         }
-        else if (snapshot.Latest != cachedId)
+        else if (latest != cachedId)
         {
             try { await ReadLatest(client, ct); }
             catch (Exception error) when (!ct.IsCancellationRequested &&
-                (error is IOException or CryptographicException or UnauthorizedAccessException))
+                (error is IOException or CryptographicException or UnauthorizedAccessException or InvalidDataException))
             {
                 received.Text = "Не удалось получить фрагмент. " + Friendly(error);
             }
         }
     }
+
+    // While signals are live, a fragment already downloaded is current: paste without a round trip.
+    private byte[]? FreshCache() =>
+        live && lastSignal is { Pending: false } signal && signal.Latest is { } id && id == cachedId &&
+        cachedContent != null && deadline > DateTimeOffset.UtcNow ? cachedContent : null;
 
     private async Task<byte[]?> ReadLatest(Connection client, CancellationToken ct, bool forPaste = false)
     {
@@ -435,9 +526,9 @@ sealed class MainWindow : Form
             {
                 if (direct)
                     item = item with { Data = lan?.Resolve(item.Data) ?? throw new IOException("Повторите отправку фрагмента.") };
-                cachedContent = Crypto.Decrypt(key, current.Session.Device, sender, item);
+                cachedContent = Content.Unpack(Crypto.Decrypt(key, current.Session.Device, sender, item));
             }
-            catch (Exception e) when (e is CryptographicException or IOException or UnauthorizedAccessException)
+            catch (Exception e) when (e is CryptographicException or IOException or UnauthorizedAccessException or InvalidDataException)
             {
                 journal?.Add(new(item.Id, DateTimeOffset.Now, "Получение", sender.Name, "—", null,
                     direct ? "Локальная сеть" : "VPS", "Ошибка получения"));
@@ -630,6 +721,8 @@ sealed class MainWindow : Form
         settingsPanel.Visible = false;
         ownLatest = null;
         notified = null;
+        lastSignal = null;
+        live = false;
         UpdateDevices();
         ClearCache();
     }
@@ -661,14 +754,18 @@ sealed class MainWindow : Form
                     using var capture = ScreenSelection.SelectArea(captureKey, ct);
                     if (capture is null) return;
                     ct.ThrowIfCancellationRequested();
-                    screenshot = WindowsClipboard.CaptureImage(capture);
+                    screenshot = await WindowsClipboard.CaptureImage(capture);
                 }
                 var content = screenshot ?? await WindowsClipboard.Copy(target, ct);
-                var snapshot = await client.State(ct);
-                ct.ThrowIfCancellationRequested();
-                roster = snapshot.Devices;
-                UpdateDevices();
-                var peers = Connection.OnlineAudience(snapshot, current.Session.Device, IsTrusted);
+                if (!live)
+                {
+                    // Without live signals the roster may be stale: ask the server first.
+                    var snapshot = await client.State(ct);
+                    ct.ThrowIfCancellationRequested();
+                    roster = snapshot.Devices;
+                    UpdateDevices();
+                }
+                var peers = Connection.OnlineAudience(roster, current.Session.Device, IsTrusted);
                 var recipients = peers.Where(d => d.Id != current.Session.Device).ToArray();
                 if (recipients.Length == 0 || !peers.Any(d => d.Id == current.Session.Device))
                 {
@@ -676,13 +773,26 @@ sealed class MainWindow : Form
                         content[0] == 2 ? "Изображение" : "Текст", content.Length - 1, "—", "Нет получателей"));
                     throw new InvalidOperationException("Нет подтверждённых устройств в сети. Откройте ClipLink на другом компьютере и проверьте связь.");
                 }
-                var item = Crypto.Encrypt(key!, current.Session.Device, content, peers);
+                // Compressed text only for devices that understand it.
+                var packed = Content.Pack(content, recipients.All(d => d.Protocol >= Wire.Protocol));
+                var item = Crypto.Encrypt(key!, current.Session.Device, packed, peers);
                 ShowStatus("Отправка фрагмента…");
                 ownLatest = item.Id;
-                var prepared = lan?.Prepare(item, current.Session.Device, ct);
                 var names = string.Join(", ", recipients.Select(d => d.Name));
                 var kind = content[0] == 2 ? "Изображение" : "Текст";
-                try { await client.Publish(item, ct, prepared); }
+                Task<Envelope>? prepared = null;
+                try
+                {
+                    if (lan != null && lan.Eligible(item, current.Session.Device))
+                    {
+                        // Announce and try the local network at the same time, then upload only a link.
+                        var begin = client.Begin(item.Id, ct);
+                        prepared = lan.Prepare(item, current.Session.Device, ct);
+                        await Task.WhenAll(begin, prepared);
+                        await client.Publish(await prepared, true, ct);
+                    }
+                    else await client.Publish(item, false, ct);
+                }
                 catch (Exception) when (!ct.IsCancellationRequested)
                 {
                     journal?.Add(new(item.Id, DateTimeOffset.Now, "Отправка", names, kind, content.Length - 1, "—", "Ошибка отправки"));
@@ -696,7 +806,7 @@ sealed class MainWindow : Form
             else
             {
                 ShowStatus("Получение фрагмента…");
-                var content = await ReadLatest(client, ct, forPaste: true);
+                var content = FreshCache() ?? await ReadLatest(client, ct, forPaste: true);
                 if (content is null) throw new InvalidOperationException("Нет доступного фрагмента. Повторите отправку с другого ПК.");
                 var pasted = await WindowsClipboard.Paste(target, content, ct);
                 ShowStatus(pasted ? "Команда вставки передана." : "Фрагмент в буфере Windows. Нажмите Ctrl+V.", !pasted);
@@ -854,6 +964,8 @@ sealed class MainWindow : Form
         {
             resourcesDisposed = true;
             updateTimer.Dispose();
+            SystemEvents.PowerModeChanged -= PowerChanged;
+            System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged -= NetworkAvailability;
             lifetime.Cancel();
             lifetime.Dispose();
             StopSession();

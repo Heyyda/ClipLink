@@ -10,5 +10,6 @@
     <Compile Include="../Client/ChannelIdentity.cs" Link="ChannelIdentity.cs" />
     <Compile Include="../Client/Crypto.cs" Link="Crypto.cs" />
     <Compile Include="../Client/LanTransfer.cs" Link="LanTransfer.cs" />
+    <Compile Include="../Client/Content.cs" Link="Content.cs" />
   </ItemGroup>
 </Project>

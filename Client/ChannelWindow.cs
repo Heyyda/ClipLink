@@ -27,12 +27,14 @@ internal sealed class ChannelWindow : Form
     private readonly Button join = new() { Text = "Войти" }, create = new() { Text = "Создать" },
         leave = new() { Text = "Отключиться" }, share = new() { Text = "Приглашение" };
     private readonly TableLayoutPanel grid = new() { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(14), RowCount = 11 };
-    private readonly System.Windows.Forms.Timer timer = new() { Interval = 1200 };
+    // With server signals the timer only renews membership; older servers need fast polling.
+    private readonly System.Windows.Forms.Timer timer = new() { Interval = 15_000 };
     private CancellationTokenSource? membership;
     private ChannelIdentity? identity;
     private ChannelMember? target;
     private Guid? ack;
     private bool polling;
+    private bool again;
     private readonly HashSet<Guid> seen = new();
     private readonly Queue<Guid> recent = new();
 
@@ -160,6 +162,7 @@ internal sealed class ChannelWindow : Form
             }
             invite.SelectedItem = known;
             status.Text = $"В сети · {room.Name}";
+            timer.Interval = connection.Legacy ? 1200 : 15_000;
             timer.Start();
             await Poll();
         }
@@ -177,10 +180,17 @@ internal sealed class ChannelWindow : Form
         catch(Exception) { /* The server also expires an abandoned membership. */ }
     }
 
+    // The server signalled a new message or a membership change.
+    internal void Poke() => _ = Poll();
+
     private async Task Poll()
     {
-        if(polling || identity is not { } room || membership is not { } session) return;
+        if(polling) { again = true; return; }
+        if(identity is not { } room || membership is not { } session) return;
         polling = true;
+        again = false;
+        int interval = connection.Legacy ? 1200 : 15_000;
+        if(timer.Interval != interval) timer.Interval = interval;
         try
         {
             var state = await connection.ChannelState(new(room.Join.Room,room.Join.Member.PublicKey,ack),session.Token);
@@ -208,6 +218,7 @@ internal sealed class ChannelWindow : Form
         { Reset(); status.Text = "Канал отключён. Войдите снова."; }
         catch(Exception e) { status.Text = Error(e); }
         finally { polling = false; }
+        if(again && membership != null) await Poll();
     }
 
     private void Display(byte[] bytes,string sender)
