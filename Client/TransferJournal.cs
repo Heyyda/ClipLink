@@ -12,6 +12,7 @@ internal sealed class TransferJournal
     private List<TransferEvent> events = [];
     internal IReadOnlyList<TransferEvent> Events => events;
     internal string? Warning { get; private set; }
+    internal event Action? Changed;
 
     internal TransferJournal(Guid device)
     {
@@ -44,38 +45,6 @@ internal sealed class TransferJournal
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException)
         { Warning = "Новые записи доступны только до закрытия приложения."; }
-    }
-
-    internal void Show(Form owner)
-    {
-        using var dialog = new Form { Text = "Журнал передач · ClipLink", Font = owner.Font,
-            StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(850, 385), MinimizeBox = false };
-        var list = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true };
-        foreach (var (name, width) in new[] { ("Время",105), ("Операция",85), ("Устройства",190),
-            ("Тип",85), ("Размер",75), ("Маршрут",115), ("Результат",155) }) list.Columns.Add(name,width);
-        void RefreshRows()
-        {
-            list.BeginUpdate();
-            list.Items.Clear();
-            foreach (var e in events)
-                list.Items.Add(new ListViewItem(new[] { e.Time.LocalDateTime.ToString("dd.MM HH:mm:ss"),
-                    e.Direction, e.Devices, e.Kind, e.Bytes is int size ? $"{size:N0} Б" : "—", e.Route, e.Result }));
-            list.EndUpdate();
-        }
-        var note = new Label { Dock = DockStyle.Bottom, Height = 34, Padding = new Padding(6),
-            Text = Warning ?? "Последние 30 передач на этом компьютере. Содержимое буфера в журнал не записывается." };
-        dialog.Controls.Add(list);
-        dialog.Controls.Add(note);
-        RefreshRows();
-        using var timer = new System.Windows.Forms.Timer { Interval = 1000 };
-        var last = events.FirstOrDefault();
-        timer.Tick += (_, _) => {
-            if (last == events.FirstOrDefault()) return;
-            last = events.FirstOrDefault();
-            RefreshRows();
-            if (Warning != null) note.Text = Warning;
-        };
-        timer.Start();
-        dialog.ShowDialog(owner);
+        Changed?.Invoke();
     }
 }

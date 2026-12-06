@@ -76,6 +76,13 @@ static class WindowsClipboard
         await WaitForAltRelease(ct);
         if (target == IntPtr.Zero || GetForegroundWindow() != target)
             throw new InvalidOperationException("Активное окно сменилось. Нажмите вставку ещё раз.");
+        Put(content);
+        return Shortcut(target, Keys.V);
+    }
+
+    // Places a received fragment in the Windows clipboard without pasting it.
+    public static void Put(byte[] content)
+    {
         var data = new DataObject();
         using var image = content[0] == 2 ? ImageFrom(content) : null;
         if (image is not null) data.SetImage(image);
@@ -83,7 +90,6 @@ static class WindowsClipboard
         else throw new InvalidOperationException("Этот формат не поддерживается.");
         data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(new byte[4]));
         Clipboard.SetDataObject(data, true, 5, 20);
-        return Shortcut(target, Keys.V);
     }
 
     // Returns ready bytes, or a bitmap that still needs encoding.
