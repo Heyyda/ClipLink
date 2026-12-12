@@ -6,10 +6,14 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Shared/ChannelWire.cs" Link="ChannelWire.cs" />
     <Compile Include="../Shared/Protocol.cs" Link="Protocol.cs" />
+    <Compile Include="../Client/Connection.cs" Link="Connection.cs" />
     <Compile Include="../Client/ChannelIdentity.cs" Link="ChannelIdentity.cs" />
     <Compile Include="../Client/Crypto.cs" Link="Crypto.cs" />
+    <Compile Include="../Client/LanFile.cs" Link="LanFile.cs" />
     <Compile Include="../Client/LanTransfer.cs" Link="LanTransfer.cs" />
+    <Compile Include="../Client/FileBundle.cs" Link="FileBundle.cs" />
     <Compile Include="../Client/Content.cs" Link="Content.cs" />
   </ItemGroup>
 </Project>

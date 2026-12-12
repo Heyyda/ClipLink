@@ -5,26 +5,33 @@ namespace ClipLink;
 
 static class Theme
 {
-    public static readonly Color Back = Color.FromArgb(240, 245, 245);
-    public static readonly Color Strip = Color.FromArgb(227, 236, 236);
-    public static readonly Color Ink = Color.FromArgb(28, 52, 56);
-    public static readonly Color Muted = Color.FromArgb(78, 102, 105);
+    public static readonly bool Dark = ReadDark();
+    private static bool ReadDark()
+    {
+        try { return Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\ClipLink","Dark",0) is 1; }
+        catch { return false; }
+    }
+    public static readonly Color Surface = Dark ? Color.FromArgb(34,48,52) : Color.White;
+    public static readonly Color Back = Dark ? Color.FromArgb(21,32,35) : Color.FromArgb(240, 245, 245);
+    public static readonly Color Strip = Dark ? Color.FromArgb(30,44,48) : Color.FromArgb(227, 236, 236);
+    public static readonly Color Ink = Dark ? Color.FromArgb(232,245,242) : Color.FromArgb(28, 52, 56);
+    public static readonly Color Muted = Dark ? Color.FromArgb(177,201,203) : Color.FromArgb(78, 102, 105);
     public static readonly Color Header = Color.FromArgb(21, 66, 71);
     public static readonly Color Accent = Color.FromArgb(22, 103, 95);
-    public static readonly Color AccentSoft = Color.FromArgb(221, 241, 235);
-    public static readonly Color AccentInk = Color.FromArgb(15, 79, 71);
-    public static readonly Color Line = Color.FromArgb(211, 222, 222);
-    public static readonly Color Calm = Color.FromArgb(230, 235, 235);
-    public static readonly Color CalmInk = Color.FromArgb(62, 83, 85);
-    public static readonly Color Warm = Color.FromArgb(255, 248, 238);
+    public static readonly Color AccentSoft = Dark ? Color.FromArgb(25,74,68) : Color.FromArgb(221, 241, 235);
+    public static readonly Color AccentInk = Dark ? Color.FromArgb(166,239,216) : Color.FromArgb(15, 79, 71);
+    public static readonly Color Line = Dark ? Color.FromArgb(63,85,89) : Color.FromArgb(211, 222, 222);
+    public static readonly Color Calm = Dark ? Color.FromArgb(43,60,66) : Color.FromArgb(230, 235, 235);
+    public static readonly Color CalmInk = Dark ? Color.FromArgb(210,226,229) : Color.FromArgb(62, 83, 85);
+    public static readonly Color Warm = Dark ? Color.FromArgb(70,50,40) : Color.FromArgb(255, 248, 238);
     public static readonly Color WarmLine = Color.FromArgb(232, 207, 168);
-    public static readonly Color Danger = Color.FromArgb(138, 74, 18);
+    public static readonly Color Danger = Dark ? Color.FromArgb(255,184,141) : Color.FromArgb(138, 74, 18);
     public static readonly Color DangerLine = Color.FromArgb(217, 185, 160);
     public static readonly Color Warning = Color.FromArgb(201, 119, 46);
     public static readonly Color Online = Color.FromArgb(30, 142, 110);
     public static readonly Color Live = Color.FromArgb(95, 212, 180);
     public static readonly Color Offline = Color.FromArgb(167, 180, 181);
-    public static readonly Color Quote = Color.FromArgb(245, 248, 248);
+    public static readonly Color Quote = Dark ? Color.FromArgb(25,38,42) : Color.FromArgb(245, 248, 248);
 }
 
 enum Look { Primary, Secondary, Danger, Ghost, Key }
@@ -50,7 +57,7 @@ static class Ui
 
     public static TextBox Input(string text, string name) => new()
     {
-        Text = text, AccessibleName = name, Anchor = AnchorStyles.Left | AnchorStyles.Right,
+        Text = text, AccessibleName = name, BackColor = Theme.Quote, ForeColor = Theme.Ink, Anchor = AnchorStyles.Left | AnchorStyles.Right,
         Font = Font(10f), Margin = new Padding(0, 2, 0, 8)
     };
 
@@ -71,10 +78,10 @@ static class Ui
         var (back, fore, border, hover) = look switch
         {
             Look.Primary => (Theme.Accent, Color.White, Theme.Accent, Color.FromArgb(14, 85, 78)),
-            Look.Danger => (Color.White, Theme.Danger, Theme.DangerLine, Color.FromArgb(253, 245, 239)),
+            Look.Danger => (Theme.Surface, Theme.Danger, Theme.DangerLine, Theme.Warm),
             Look.Ghost => (Theme.Header, Color.White, Color.FromArgb(78, 123, 128), Color.FromArgb(32, 88, 94)),
-            Look.Key => (Color.FromArgb(247, 250, 250), Theme.Header, Color.FromArgb(195, 210, 210), Color.FromArgb(235, 243, 243)),
-            _ => (Color.White, Theme.Accent, Color.FromArgb(184, 207, 203), Color.FromArgb(238, 246, 244))
+            Look.Key => (Theme.Quote, Theme.Ink, Color.FromArgb(195, 210, 210), Theme.Calm),
+            _ => (Theme.Surface, Theme.Dark ? Theme.AccentInk : Theme.Accent, Color.FromArgb(184, 207, 203), Theme.Calm)
         };
         button.BackColor = back;
         button.ForeColor = fore;
@@ -247,7 +254,7 @@ sealed class Card : TableLayoutPanel
         Padding = new Padding(12, 10, 12, 10);
         Margin = new Padding(0, 0, 0, 10);
         Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        BackColor = fill ?? Color.White;
+        BackColor = fill ?? Theme.Surface;
         border = line ?? Theme.Line;
         DoubleBuffered = true;
         SetStyle(ControlStyles.ResizeRedraw, true);

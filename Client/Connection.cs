@@ -9,41 +9,6 @@ namespace ClipLink;
 
 sealed record Profile(string Address, string Login, Session Session, byte[] PrivateKey, Dictionary<Guid, string> Trusted, string[]? ChannelInvites = null);
 
-static class Profiles
-{
-    private static readonly string PathName = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClipLink", "profile.bin");
-
-    public static Profile? Load() => !File.Exists(PathName) ? null : JsonSerializer.Deserialize<Profile>(
-        ProtectedData.Unprotect(File.ReadAllBytes(PathName), null, DataProtectionScope.CurrentUser));
-
-    public static void Save(Profile profile)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(PathName)!);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(profile);
-        try
-        {
-            File.WriteAllBytes(PathName + ".tmp", ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser));
-            File.Move(PathName + ".tmp", PathName, true);
-        }
-        finally { CryptographicOperations.ZeroMemory(bytes); }
-    }
-
-    public static void Forget() => File.Delete(PathName);
-
-    // Servers that moved keep the same accounts and devices, so a saved session can follow them.
-    public const string DefaultAddress = "https://193.232.91.87:9443";
-    private static readonly string[] MovedAddresses = ["https://162.248.164.225:8443"];
-
-    public static Profile Migrate(Profile profile)
-    {
-        if (!MovedAddresses.Contains(profile.Address.Trim().TrimEnd('/'), StringComparer.OrdinalIgnoreCase)) return profile;
-        var moved = profile with { Address = DefaultAddress };
-        Save(moved);
-        return moved;
-    }
-}
-
 sealed class Connection : IDisposable
 {
     // A lane is one HTTP handler. Warm lanes keep an HTTP/2 connection open with cheap PING frames,
@@ -53,7 +18,12 @@ sealed class Connection : IDisposable
         public HttpClient Http { get; } = http;
         public HttpClient Transfers { get; } = transfers;
         public bool Warm { get; } = warm;
-        public void Dispose() { Transfers.Dispose(); Http.Dispose(); }
+        private int users = 1;
+        public Lane Acquire() { Interlocked.Increment(ref users); return this; }
+        public void Dispose()
+        {
+            if (Interlocked.Decrement(ref users) == 0) { Transfers.Dispose(); Http.Dispose(); }
+        }
     }
 
     private readonly Uri uri;
@@ -105,8 +75,27 @@ sealed class Connection : IDisposable
         }
     }
 
-    private HttpClient http => lane.Http;
-    private HttpClient transfers => lane.Transfers;
+    private Lane Rent()
+    {
+        lock (sync)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return lane.Acquire();
+        }
+    }
+    public long? ResponseMs { get; private set; }
+
+    internal void ResetNetwork()
+    {
+        Lane previous;
+        lock (sync)
+        {
+            if (disposed) return;
+            previous = lane;
+            lane = CreateLane(false);
+        }
+        previous.Dispose();
+    }
 
     // Switch between a kept-alive connection (two devices online) and no idle connection at all.
     public void SetWarm(bool warm)
@@ -118,26 +107,24 @@ sealed class Connection : IDisposable
             previous = lane;
             lane = CreateLane(warm);
         }
-        if (warm) _ = Prewarm(lane);
-        // Requests already running on the previous lane finish before it is released.
-        _ = Task.Delay(TimeSpan.FromSeconds(Limits.TransferTimeoutSeconds + 5)).ContinueWith(_ => previous.Dispose(),
-            TaskScheduler.Default);
+        previous.Dispose();
+        if (warm) _ = Prewarm();
     }
 
-    // The TLS handshake happens now rather than on the next Alt+C.
-    private static async Task Prewarm(Lane target)
+    private async Task Prewarm()
     {
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, "health");
-            using var response = await target.Http.SendAsync(request);
+            using var target = Rent();
+            using var response = await target.Http.GetAsync("health");
         }
         catch (Exception e) when (e is HttpRequestException or OperationCanceledException or ObjectDisposedException) { }
     }
 
     public async Task<Session> Login(Credentials credentials, bool register)
     {
-        using var response = await http.PostAsJsonAsync(register ? "register" : "login", credentials);
+        using var lease = Rent();
+        using var response = await lease.Http.PostAsJsonAsync(register ? "register" : "login", credentials);
         if (response.StatusCode == HttpStatusCode.BadRequest)
         {
             var error = await response.Content.ReadFromJsonAsync<JsonElement>();
@@ -148,7 +135,27 @@ sealed class Connection : IDisposable
         return (await response.Content.ReadFromJsonAsync<Session>())!;
     }
 
-    public async Task<State> State(CancellationToken ct) => (await http.GetFromJsonAsync<State>("state", ct))!;
+    public async Task<State> State(CancellationToken ct)
+    {
+        using var lease = Rent();
+        var start = System.Diagnostics.Stopwatch.StartNew();
+        var state = await lease.Http.GetFromJsonAsync<State>("state", ct);
+        ResponseMs = start.ElapsedMilliseconds;
+        return state!;
+    }
+
+    public async Task ChangePassword(Profile current, string password, CancellationToken ct)
+    {
+        using var lease = Rent();
+        using var start = await lease.Http.PostAsync("password/challenge", null, ct);
+        start.EnsureSuccessStatusCode();
+        var challenge = await start.Content.ReadFromJsonAsync<PasswordChallenge>(cancellationToken: ct);
+        using var key = Crypto.NewKey();
+        key.ImportPkcs8PrivateKey(current.PrivateKey, out _);
+        var proof = PasswordProof.Make(key, challenge!.PublicKey, current.Session.Device, password);
+        using var result = await lease.Http.PostAsJsonAsync("password/change", new PasswordChange(password, proof), ct);
+        result.EnsureSuccessStatusCode();
+    }
 
     internal static Device[] OnlineAudience(Device[] devices, Guid self, Func<Device, bool> trusted) =>
         devices.Where(d => d.Approved && (d.Online || d.Id == self) && trusted(d)).ToArray();
@@ -156,23 +163,38 @@ sealed class Connection : IDisposable
     private static bool Missing(HttpResponseMessage response) =>
         response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed;
 
-    public async Task<(bool Unchanged, Delivery? Item, bool Pending)> Latest(Guid? known, CancellationToken ct)
+    public async Task<(bool Unchanged, Delivery? Item, bool Pending)> Latest(Guid? known, CancellationToken ct, bool wait = false, Guid? previous = null)
     {
+        using var lease = Rent();
         if (!Legacy)
         {
-            using var binary = await transfers.GetAsync(known.HasValue ? $"v2/latest?known={known}" : "v2/latest", ct);
+            string path = known.HasValue ? $"v2/latest?known={known}" : "v2/latest";
+            if (wait) path += known.HasValue ? "&wait=1" : "?wait=1";
+            if (wait && previous.HasValue) path += $"&previous={previous}";
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(Limits.TransferTimeoutSeconds));
+            using var binary = await lease.Transfers.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            if (binary.StatusCode == HttpStatusCode.Conflict)
+                throw new InvalidOperationException("Передача отменена. Предыдущий фрагмент не вставлен.");
             if (!Missing(binary))
             {
                 if (binary.StatusCode == HttpStatusCode.NotModified) return (true, null, false);
                 if (binary.StatusCode == HttpStatusCode.NoContent) return (false, null, false);
                 if (binary.StatusCode == HttpStatusCode.Accepted) return (false, null, true);
                 binary.EnsureSuccessStatusCode();
-                var body = await binary.Content.ReadAsByteArrayAsync(ct);
+                if (binary.Content.Headers.ContentLength is long length)
+                {
+                    using var stream = await binary.Content.ReadAsStreamAsync(timeout.Token);
+                    return (false, await Wire.ReadDelivery(stream, length, timeout.Token), false);
+                }
+                // A legacy reverse proxy may drop Content-Length.
+                await binary.Content.LoadIntoBufferAsync(Limits.Request, timeout.Token);
+                var body = await binary.Content.ReadAsByteArrayAsync(timeout.Token);
                 return (false, Wire.ReadDelivery(body) ?? throw new IOException("Неверный ответ сервера."), false);
             }
             Legacy = true;
         }
-        using var response = await transfers.GetAsync(known.HasValue ? $"latest?known={known}" : "latest", ct);
+        using var response = await lease.Transfers.GetAsync(known.HasValue ? $"latest?known={known}" : "latest", ct);
         if (response.StatusCode == HttpStatusCode.NotModified) return (true, null, false);
         if (response.StatusCode == HttpStatusCode.NoContent) return (false, null, false);
         if (response.StatusCode == HttpStatusCode.Accepted) return (false, null, true);
@@ -183,17 +205,51 @@ sealed class Connection : IDisposable
     // Tells other devices that a new fragment is coming, before a slower local network attempt.
     public async Task Begin(Guid id, CancellationToken ct)
     {
-        using var ticket = await http.PostAsync($"latest/{id}", null, ct);
+        using var lease = Rent();
+        using var ticket = await lease.Http.PostAsync($"latest/{id}", null, ct);
         ticket.EnsureSuccessStatusCode();
     }
 
-    public async Task Publish(Envelope item, bool begun, CancellationToken ct)
+    public async Task Abort(Guid id)
     {
+        try
+        {
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var lease = Rent();
+            using var result = await lease.Http.DeleteAsync($"v2/latest/{id}", limit.Token);
+        }
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or ObjectDisposedException) { }
+    }
+
+    // A retry can only complete the original ticket. A more recent send always wins.
+    internal async Task PublishFile(Envelope item, bool begun, CancellationToken ct, List<Guid>? local, IProgress<int> progress)
+    {
+        if (!begun) await Begin(item.Id,ct);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(Limits.TransferTimeoutSeconds));
+        for (int attempt = 0; ; attempt++)
+        {
+            try { await Publish(item, true, deadline.Token, local, progress); return; }
+            catch (HttpRequestException e) when (attempt < 4 && !Legacy && e.StatusCode == null)
+            {
+                progress.Report(-1);
+                await Task.Delay(750 << attempt, deadline.Token);
+            }
+        }
+    }
+
+    public async Task Publish(Envelope item, bool begun, CancellationToken ct, List<Guid>? local = null, IProgress<int>? progress = null)
+    {
+        using var lease = Rent();
         if (!Legacy)
         {
-            using var content = new ByteArrayContent(Wire.Upload(item));
+            using var content = new TransferContent(Wire.UploadPrefix(item), item.Data, progress);
             content.Headers.ContentType = new(Wire.Binary);
-            using var binary = await transfers.PostAsync($"v2/latest/{item.Id}" + (begun ? "?begun=true" : ""), content, ct);
+            var path = $"v2/latest/{item.Id}?begun={begun.ToString().ToLowerInvariant()}";
+            if (progress != null) path += "&recover=1";
+            if (local != null && !LanTransfer.IsMarker(item.Data))
+                path += string.Concat(local.Select(id => $"&lan={id}"));
+            using var binary = await lease.Transfers.PostAsync(path, content, ct);
             if (!Missing(binary))
             {
                 if (binary.StatusCode == HttpStatusCode.BadRequest)
@@ -204,34 +260,88 @@ sealed class Connection : IDisposable
             Legacy = true;
         }
         if (!begun) await Begin(item.Id, ct);
-        using var response = await transfers.PostAsJsonAsync("latest", item, ct);
+        using var response = await lease.Transfers.PostAsJsonAsync("latest", item, ct);
         if (response.StatusCode == HttpStatusCode.BadRequest)
             throw new InvalidOperationException("Фрагмент не принят. Возможно, уже отправлен более новый.");
         response.EnsureSuccessStatusCode();
     }
 
-    internal async Task ChannelPost<T>(string action, T value, CancellationToken ct)
+    private bool binaryChannels;
+
+    internal async Task ChannelPost<T>(string action, T value, CancellationToken ct, IProgress<int>? progress = null)
     {
-        using var response = await transfers.PostAsJsonAsync("channel/" + action,value,ct);
+        using var lease = Rent();
+        if (binaryChannels && action == "send" && value is ChannelSend send)
+        {
+            using var packet = ChannelWire.Upload(send,progress);
+            using var upload = await lease.Transfers.PostAsync("channel/send-v2", packet, ct);
+            upload.EnsureSuccessStatusCode();
+            return;
+        }
+        using var response = await lease.Transfers.PostAsJsonAsync("channel/" + action,value,ct);
         response.EnsureSuccessStatusCode();
     }
 
     internal async Task<ChannelSnapshot> ChannelState(ChannelPoll value, CancellationToken ct)
     {
-        using var response = await transfers.PostAsJsonAsync("channel/poll", value, ct);
+        using var lease = Rent();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(Limits.TransferTimeoutSeconds));
+        var client = lease.Transfers;
+        using var request = new HttpRequestMessage(HttpMethod.Post, "channel/poll?binary=1")
+        {
+            Version = client.DefaultRequestVersion, VersionPolicy = client.DefaultVersionPolicy,
+            Content = JsonContent.Create(value)
+        };
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         response.EnsureSuccessStatusCode();
-        return (await response.Content.ReadFromJsonAsync<ChannelSnapshot>(cancellationToken:ct))!;
+        binaryChannels = response.Headers.TryGetValues(ChannelWire.Capability, out var values) && values.Contains("2");
+        if (response.Content.Headers.ContentType?.MediaType == ChannelWire.MediaType)
+        {
+            using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+            return await ChannelWire.ReadSnapshot(stream, response.Content.Headers.ContentLength, timeout.Token);
+        }
+        await response.Content.LoadIntoBufferAsync(Limits.Request, timeout.Token);
+        return (await response.Content.ReadFromJsonAsync<ChannelSnapshot>(cancellationToken:timeout.Token))!;
+    }
+
+    public async Task Rename(Guid id, string name, CancellationToken ct)
+    {
+        using var lease = Rent();
+        using var result = await lease.Http.PostAsJsonAsync($"devices/{id}/name",new DeviceName(name),ct);
+        result.EnsureSuccessStatusCode();
+    }
+
+    internal async Task Confirm(Guid id, CancellationToken ct)
+    {
+        try
+        {
+            using var lease = Rent();
+            using var result = await lease.Http.PostAsync($"received/{id}",null,ct);
+        }
+        catch (Exception e) when (e is OperationCanceledException or HttpRequestException or ObjectDisposedException) { }
+    }
+
+    internal async Task<long> Probe(CancellationToken ct)
+    {
+        using var lease = Rent();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        using var result = await lease.Http.GetAsync("health",ct);
+        result.EnsureSuccessStatusCode();
+        return clock.ElapsedMilliseconds;
     }
 
     public async Task Approve(Guid id, CancellationToken ct)
     {
-        using var response = await http.PostAsync($"devices/{id}/approve", null, ct);
+        using var lease = Rent();
+        using var response = await lease.Http.PostAsync($"devices/{id}/approve", null, ct);
         response.EnsureSuccessStatusCode();
     }
 
     public async Task Revoke(Guid id, CancellationToken ct)
     {
-        using var response = await http.DeleteAsync($"devices/{id}", ct);
+        using var lease = Rent();
+        using var response = await lease.Http.DeleteAsync($"devices/{id}", ct);
         response.EnsureSuccessStatusCode();
     }
 
@@ -243,7 +353,7 @@ sealed class Connection : IDisposable
         socket.Options.CollectHttpResponseDetails = true;
         // The server sends a heartbeat; the client itself stays silent.
         socket.Options.KeepAliveInterval = TimeSpan.Zero;
-        var address = new UriBuilder(new Uri(uri, "events?v=" + Wire.Protocol))
+        var address = new UriBuilder(new Uri(uri, "events?v=" + Wire.Protocol + "&files=1&receipts=1"))
         {
             Scheme = uri.Scheme == "https" ? "wss" : "ws"
         };
@@ -274,6 +384,7 @@ sealed class Connection : IDisposable
     {
         lock (sync)
         {
+            if (disposed) return;
             disposed = true;
             lane.Dispose();
         }

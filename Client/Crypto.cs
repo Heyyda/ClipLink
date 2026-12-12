@@ -65,7 +65,7 @@ static class Crypto
     private static byte[] Context(Guid item, Guid sender, Guid recipient) =>
         [.. item.ToByteArray(), .. sender.ToByteArray(), .. recipient.ToByteArray()];
 
-    private static byte[] Seal(byte[] key, byte[] value, byte[] context)
+    internal static byte[] Seal(byte[] key, byte[] value, byte[] context)
     {
         var result = new byte[28 + value.Length];
         RandomNumberGenerator.Fill(result.AsSpan(0, 12));
@@ -74,7 +74,7 @@ static class Crypto
         return result;
     }
 
-    private static byte[] Open(byte[] key, byte[] value, byte[] context)
+    internal static byte[] Open(byte[] key, byte[] value, byte[] context)
     {
         if (value.Length < 28) throw new CryptographicException("Повреждённый фрагмент.");
         var result = new byte[value.Length - 28];

@@ -28,7 +28,7 @@ internal sealed class ChannelIdentity : IDisposable
         Name = parts[0];
         secret = Convert.FromHexString(parts[1]);
         var room = Convert.ToBase64String(HMACSHA256.HashData(secret,"ClipLink channel id v1"u8));
-        var member = new ChannelMember(id,alias.Trim(),Crypto.PublicKey(key),"");
+        var member = new ChannelMember(id,alias.Trim(),Crypto.PublicKey(key),"",true);
         Join = new(room,member with {Proof = Convert.ToBase64String(Proof(member))});
     }
 

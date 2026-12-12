@@ -36,7 +36,7 @@ static class Program
     }
 }
 
-sealed class MainWindow : Form
+sealed partial class MainWindow : Form
 {
     private const int ClipTab = 0, DevicesTab = 1, ChannelsTab = 2, JournalTab = 3, SettingsTab = 4;
     private static readonly CultureInfo Russian = CultureInfo.GetCultureInfo("ru-RU");
@@ -55,7 +55,7 @@ sealed class MainWindow : Form
     private readonly Page[] pages = [new(), new(), new(), new(), new()];
     private readonly FlowLayoutPanel tabStrip = new()
     {
-        Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false,
+        Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
         BackColor = Theme.Strip, Padding = new Padding(8, 7, 8, 0)
     };
     private readonly List<Button> tabButtons = [];
@@ -79,7 +79,7 @@ sealed class MainWindow : Form
     private readonly TextBox fragmentText = new()
     {
         Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None,
-        BackColor = Theme.Quote, Font = Ui.Font(9f, FontStyle.Regular, "Consolas"), Height = 84,
+        BackColor = Theme.Quote, ForeColor = Theme.Ink, Font = Ui.Font(9f, FontStyle.Regular, "Consolas"), Height = 84,
         Margin = Padding.Empty, AccessibleName = "Полученный текст"
     };
     private readonly PictureBox fragmentPicture = new()
@@ -97,11 +97,11 @@ sealed class MainWindow : Form
     private bool sendIdle = true;
 
     // «Устройства»
-    private readonly Label deviceSummary = Ui.Text("", 9.5f, FontStyle.Regular, Theme.Header, true);
+    private readonly Label deviceSummary = Ui.Text("", 9.5f, FontStyle.Regular, Theme.Ink, true);
     private readonly TableLayoutPanel deviceRows = Ui.Stack();
     private readonly Card pairCard = new(Theme.Warm, Theme.WarmLine);
     private readonly Label pairText = Ui.Text("", 9f, FontStyle.Regular, null, true);
-    private readonly Label pairCode = Ui.Text("", 15f, FontStyle.Regular, Theme.Header);
+    private readonly Label pairCode = Ui.Text("", 15f, FontStyle.Regular, Theme.Ink);
     private string deviceSignature = "";
     private Device? pairing;
 
@@ -117,7 +117,7 @@ sealed class MainWindow : Form
     private readonly Toggle notifications = new("Уведомления о входящих");
     private readonly Label serverLine = Ui.Text("", 8.5f, FontStyle.Regular, Theme.Muted);
     private readonly Label accountLine = Ui.Text("", 8.5f, FontStyle.Regular, Theme.Muted);
-    private readonly LinkLabel updateLink = new() { AutoSize = true, Text = "Проверить обновления", LinkColor = Theme.Accent, Margin = new Padding(0, 2, 0, 2) };
+    private readonly LinkLabel updateLink = new() { AutoSize = true, Text = "Проверить обновления", LinkColor = Theme.Dark ? Theme.Live : Theme.Accent, Margin = new Padding(0, 2, 0, 2) };
     private string? capturing;
 
     private readonly NotifyIcon tray = new() { Icon = SystemIcons.Application, Text = "ClipLink", Visible = true };
@@ -199,6 +199,8 @@ sealed class MainWindow : Form
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Открыть ClipLink", null, (_, _) => OpenTab(ClipTab));
+        var cancelItem = menu.Items.Add("Отменить передачу",null,(_,_) => activeSend?.Cancel());
+        menu.Opening += (_,_) => cancelItem.Visible = activeSend != null && sending;
         menu.Items.Add("Каналы", null, (_, _) => OpenTab(ChannelsTab));
         menu.Items.Add("Настройки", null, (_, _) => OpenTab(SettingsTab));
         menu.Items.Add("Проверить обновления", null, async (_, _) => { OpenTab(SettingsTab); await CheckUpdate(true); });
@@ -207,18 +209,28 @@ sealed class MainWindow : Form
         tray.DoubleClick += (_, _) => OpenWindow();
         tray.BalloonTipClicked += (_, _) => OpenWindow();
         hotkeys.Pressed += async id => await UseClipboard(id);
+        AllowDrop = true;
+        DragEnter += (_, e) => e.Effect = !working && profile != null && tab == ClipTab &&
+            e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
+        DragDrop += async (_,e) =>
+        {
+            if (tab == ClipTab && e.Data?.GetData(DataFormats.FileDrop) is string[] paths)
+                await UseClipboard(1, paths);
+        };
+        stopSending.Visible = receipt.Visible = false;
+        stopSending.Click += (_,_) => activeSend?.Cancel();
         FormClosing += (_, e) =>
         {
             if (exiting || e.CloseReason == CloseReason.WindowsShutDown) return;
             e.Cancel = true;
             Hide();
         };
-        expiry.Tick += (_, _) => { if (fragment != null && deadline <= DateTimeOffset.UtcNow) RenderFragment(); };
+        expiry.Tick += (_, _) => { if (cachedId != null && deadline <= DateTimeOffset.UtcNow) ClearCache(); PruneRecent(); };
         expiry.Start();
         updateLink.LinkClicked += async (_, _) => await CheckUpdate(true);
         updateTimer.Tick += async (_, _) => await CheckUpdate(false);
 
-        using (var settings = Registry.CurrentUser.OpenSubKey(SettingsKey))
+        using (var settings = ReadSettings(SettingsKey))
             notifyIncoming = settings?.GetValue("Notify") is not int value || value != 0;
         try { profile = Profiles.Load() is { } saved ? Profiles.Migrate(saved) : null; }
         catch (Exception error) { ShowStatus("Профиль недоступен. Войдите снова. " + error.Message); }
@@ -228,6 +240,8 @@ sealed class MainWindow : Form
         RenderFragment();
         SystemEvents.PowerModeChanged += PowerChanged;
         System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += NetworkAvailability;
+        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += AddressChanged;
+        networkDelay.Tick += (_,_) => { networkDelay.Stop(); Wake(); };
         Shown += (_, _) =>
         {
             if (profile is not null) StartSession();
@@ -320,8 +334,8 @@ sealed class MainWindow : Form
             var button = tabButtons[i];
             bool chosen = i == tab;
             button.BackColor = chosen ? Theme.Back : Theme.Strip;
-            button.ForeColor = chosen ? Theme.Header : Theme.Muted;
-            button.FlatAppearance.MouseOverBackColor = chosen ? Theme.Back : Color.FromArgb(236, 242, 242);
+            button.ForeColor = chosen ? Theme.Ink : Theme.Muted;
+            button.FlatAppearance.MouseOverBackColor = chosen ? Theme.Back : Theme.Calm;
             button.FlatAppearance.MouseDownBackColor = Theme.Back;
             button.AccessibleDescription = chosen ? "выбрана" : null;
         }
@@ -348,7 +362,7 @@ sealed class MainWindow : Form
     {
         password.UseSystemPasswordChar = true;
         var serverCaption = Caption("Адрес сервера ClipLink");
-        var customServer = new LinkLabel { Text = "Свой сервер…", AutoSize = true, LinkColor = Theme.Accent, Margin = new Padding(0, 8, 0, 2) };
+        var customServer = new LinkLabel { Text = "Свой сервер…", AutoSize = true, LinkColor = Theme.Dark ? Theme.Live : Theme.Accent, Margin = new Padding(0, 8, 0, 2) };
         serverCaption.Visible = address.Visible = false;
         customServer.LinkClicked += (_, _) =>
         {
@@ -378,12 +392,15 @@ sealed class MainWindow : Form
 
         quote.AddItems(fragmentText);
         fragmentText.Anchor = fragmentPicture.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        copyFragment.Click += (_, _) => CopyFragment();
+        copyFragment.Click += async (_, _) => await CopyFragment();
         copyFragment.Margin = new Padding(0, 2, 10, 2);
         page.Add(new Card()).AddItems(
             Caption("ПОСЛЕДНИЙ ФРАГМЕНТ"), fragmentMeta, quote, fragmentPicture, Ui.Row(1, copyFragment, fragmentHint));
 
-        page.Add(new Card()).AddItems(Caption("ОТПРАВКА"), sendStatus, sendMeter);
+        page.Add(new Card()).AddItems(Caption("ОТПРАВКА"), Ui.Row(0,Ui.Text("Только локальная сеть"),directMode), destination, sendStatus, sendMeter, stopSending, receipt);
+        var clear = Ui.Action("Очистить историю",Look.Secondary);
+        clear.Click += (_,_) => { ClearRecent(); ShowStatus("История очищена. Последний фрагмент остаётся в общем буфере."); };
+        page.Add(recentCard).AddItems(Caption("НЕДАВНИЕ · ТОЛЬКО В ПАМЯТИ"), recentRows, clear);
         page.Add(keycaps);
     }
 
@@ -412,6 +429,14 @@ sealed class MainWindow : Form
     {
         pages[JournalTab].Add(journalRows);
         pages[JournalTab].Add(journalNote);
+        var clear = Ui.Action("Очистить журнал",Look.Secondary);
+        clear.Click += (_,_) =>
+        {
+            if (MessageBox.Show(this,"Удалить записи журнала на этом ПК?","ClipLink",MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            try { journal?.Clear(); }
+            catch (Exception error) { ShowStatus(Friendly(error)); }
+        };
+        pages[JournalTab].Add(clear);
     }
 
     private void BuildSettings()
@@ -437,6 +462,7 @@ sealed class MainWindow : Form
         var signOut = Ui.Action("Выйти", Look.Danger);
         signOut.Margin = new Padding(8, 2, 0, 2);
         signOut.Click += async (_, _) => await SignOut();
+        AddPreferences(page);
         page.Add(Ui.Row(0, Ui.Stack(accountLine, updateLink), signOut));
     }
 
@@ -507,7 +533,7 @@ sealed class MainWindow : Form
         ResumeLayout(true);
         AcceptButton = signed ? null : signInButton;
         changingStartup = true;
-        using (var run = Registry.CurrentUser.OpenSubKey(RunKey))
+        using (var run = ReadSettings(RunKey))
             startup.Checked = run?.GetValue("ClipLink") is string;
         changingStartup = false;
         accountLine.Text = signed
@@ -531,9 +557,12 @@ sealed class MainWindow : Form
             journal.Changed += JournalChanged;
             journalStale = true;
             if (tab == JournalTab) RenderJournal();
-            lan = new LanTransfer(current.Session.Device);
+            var transport = lan = new LanTransfer(current.Session.Device);
+            transport.DirectReceived += item => ReceiveDirect(transport,item);
+            ConnectFileReceiver(transport);
             channel = Ui.Scaled(new ChannelPanel(connection, current.Session.Device, ChannelNotice, () => working,
                 current.ChannelInvites ?? [], RememberInvite, () => pages[ChannelsTab].Fit()), this);
+            channel.HideText = privateText.Checked;
             channelPlaceholder.Visible = false;
             pages[ChannelsTab].Add(channel);
             pages[ChannelsTab].Fit();
@@ -566,6 +595,8 @@ sealed class MainWindow : Form
         {
             BeginInvoke(() =>
             {
+                networkDelay.Stop();
+                connection?.ResetNetwork();
                 try { watchCycle?.Cancel(); }
                 catch (ObjectDisposedException) { }
             });
@@ -599,8 +630,7 @@ sealed class MainWindow : Form
                 connected = false;
                 linkState = "Нет связи";
                 roster = roster.Select(d => d with { Online = false }).ToArray();
-                lanPeers = [];
-                lan?.SetPeers(new());
+                // Preserve the last verified peers for explicit LAN mode during a temporary outage.
                 UpdateDevices();
                 if (error is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized })
                 {
@@ -613,6 +643,7 @@ sealed class MainWindow : Form
                 if (woken || Environment.TickCount64 - started > 60_000) failures = 0;
                 if (woken) continue;
                 failures++;
+                lastFailure = Friendly(error);
                 ShowStatus("Связь с сервером потеряна. Переподключение…");
                 // 1, 2, 4 ... 60 seconds with jitter, so a restarted server is not flooded.
                 double seconds = Math.Min(60, Math.Pow(2, failures - 1));
@@ -637,7 +668,13 @@ sealed class MainWindow : Form
         lastSignal = current;
         if (previous?.Roster != current.Roster) await RefreshRoster(client, ct);
         live = true;
-        if (current.Pending && cachedId != null) ClearCache();
+        if (current.Latest != ownLatest) receipt.Visible = false;
+        if (current.Latest == ownLatest && ownLatest != null && current.Received > 0 && !directMode.Checked && sentCount > 0)
+        {
+            receipt.Text = $"Получение подтверждено · {current.Received} из {sentCount}";
+            receipt.Visible = true;
+        }
+        if (!directMode.Checked && current.Pending && cachedId != null) ClearCache();
         await SyncLatest(client, current.Latest, ct);
         if (previous is { } before && before.Channel != current.Channel) channel?.Poke();
     }
@@ -662,10 +699,14 @@ sealed class MainWindow : Form
         roster = devices;
         if (lan != null && profile is { } current && key != null)
         {
-            var approved = roster.Where(d => d.Id != current.Session.Device && d.Approved && IsTrusted(d)).ToArray();
+            var approved = roster.Any(d => d.Id == current.Session.Device && d.Approved && IsTrusted(d))
+                ? roster.Where(d => d.Id != current.Session.Device && d.Approved && IsTrusted(d)).ToArray()
+                : Array.Empty<Device>();
             if (!approved.SequenceEqual(lanPeers))
             {
                 lan.SetPeers(approved.ToDictionary(d => d.Id, d => Crypto.LanKey(key, d, current.Session.Device)));
+                foreach (var peer in approved.Where(d => d.Online && !lanPeers.Any(old => old.Id == d.Id && old.Online)))
+                    _ = lan.Probe(peer.Id);
                 lanPeers = approved;
             }
         }
@@ -684,6 +725,7 @@ sealed class MainWindow : Form
 
     private async Task SyncLatest(Connection client, Guid? latest, CancellationToken ct)
     {
+        if (directMode.Checked) return;
         if (latest == ownLatest || latest is null)
         {
             if (cachedId != latest) ClearCache();
@@ -699,23 +741,60 @@ sealed class MainWindow : Form
         }
     }
 
-    // While signals are live, a fragment already downloaded is current: paste without a round trip.
-    private byte[]? FreshCache() =>
-        live && lastSignal is { Pending: false } signal && signal.Latest is { } id && id == cachedId &&
-        cachedContent != null && deadline > DateTimeOffset.UtcNow ? cachedContent : null;
+    // A notification can still be in flight when the user presses Alt+V.
+    private async Task<byte[]?> CheckedPaste(Connection client, IntPtr target, CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(6));
+        using var guard = new System.Windows.Forms.Timer { Interval = 80 };
+        guard.Tick += (_, _) =>
+        {
+            if (WindowsClipboard.GetForegroundWindow() != target) limit.Cancel();
+        };
+        guard.Start();
+        var previous = cachedId ?? notified;
+        bool waited = lastSignal?.Pending == true;
+        try
+        {
+            while (true)
+            {
+                if (WindowsClipboard.GetForegroundWindow() != target)
+                    throw new InvalidOperationException("Окно сменилось. Вставка отменена.");
+                try
+                {
+                    var bytes = await ReadLatest(client, limit.Token, true, previous);
+                    if (waited && previous.HasValue && previous == cachedId)
+                        throw new InvalidOperationException("Передача отменена. Предыдущий фрагмент не вставлен.");
+                    return bytes;
+                }
+                catch (PendingPaste)
+                {
+                    waited = true;
+                    ShowStatus("Жду новый фрагмент. Оставьте нужное окно активным.");
+                    await Task.Delay(350, limit.Token);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        { throw new InvalidOperationException("Смена окна или истёк срок ожидания. Повторите вставку в нужном окне."); }
+    }
 
-    private async Task<byte[]?> ReadLatest(Connection client, CancellationToken ct, bool forPaste = false)
+    private sealed class PendingPaste : Exception { }
+
+    private async Task<byte[]?> ReadLatest(Connection client, CancellationToken ct, bool forPaste = false, Guid? previous = null)
     {
         await latestGate.WaitAsync(ct);
         try
         {
             if (deadline <= DateTimeOffset.UtcNow) ClearCache();
-            var (unchanged, item, pending) = await client.Latest(cachedId, ct);
+            var requestedAt = DateTimeOffset.UtcNow;
+            var (unchanged, item, pending) = await client.Latest(cachedId, ct, forPaste, previous);
             ct.ThrowIfCancellationRequested();
+            if (directMode.Checked) return null;
             if (unchanged) return deadline > DateTimeOffset.UtcNow ? cachedContent : null;
             ClearCache();
             if (pending && forPaste)
-                throw new InvalidOperationException("Новый фрагмент загружается. Нажмите вставку ещё раз.");
+                throw new PendingPaste();
             if (item is null || profile is not { } current || key is null) return null;
             var sender = roster.FirstOrDefault(d => d.Id == item.Sender && IsTrusted(d));
             if (sender is null) return null;
@@ -725,7 +804,15 @@ sealed class MainWindow : Form
             {
                 if (direct)
                     item = item with { Data = lan?.Resolve(item.Data) ?? throw new IOException("Повторите отправку фрагмента.") };
-                cachedContent = Content.Unpack(Crypto.Decrypt(key, current.Session.Device, sender, item));
+                var decoded = await Task.Run(() =>
+                {
+                    using var local = Crypto.NewKey();
+                    local.ImportPkcs8PrivateKey(current.PrivateKey, out _);
+                    return Content.Unpack(Crypto.Decrypt(local, current.Session.Device, sender, item));
+                }, ct);
+                ct.ThrowIfCancellationRequested();
+                if (directMode.Checked) return null;
+                cachedContent = decoded;
             }
             catch (Exception e) when (e is CryptographicException or IOException or UnauthorizedAccessException or InvalidDataException)
             {
@@ -734,18 +821,22 @@ sealed class MainWindow : Form
                 throw;
             }
             cachedId = item.Id;
-            deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(item.SecondsLeft, 0, 600));
+            deadline = requestedAt.AddSeconds(Math.Clamp(item.SecondsLeft, 0, 600));
+            if (deadline <= DateTimeOffset.UtcNow) { ClearCache(); return null; }
             if (sender.Id != current.Session.Device && cachedContent.Length > 0 && deadline > DateTimeOffset.UtcNow)
             {
-                var kind = cachedContent[0] == Content.Png ? "Изображение" : "Текст";
+                if (cachedContent[0] == Content.Files && notified != item.Id && session != null)
+                    _ = client.Confirm(item.Id,session.Token);
+                var kind = Content.Kind(cachedContent);
                 var route = direct ? "Локальная сеть" : "VPS";
                 var now = DateTimeOffset.Now;
                 fragment = new Fragment(item.Id, kind, sender.Name, now, route, cachedContent.Length - 1);
+                RememberRecent(fragment, cachedContent);
                 RenderFragment();
-                journal?.Add(new(item.Id, now, "Получение", sender.Name, kind, cachedContent.Length - 1, route, "Готово к вставке"));
+                journal?.Add(new(item.Id, now, "Получение", sender.Name, kind, cachedContent.Length - 1, route, cachedContent[0] == Content.Files ? "Можно сохранить" : "Готово к вставке"));
                 if (notified != item.Id && !forPaste && notifyIncoming)
-                    tray.ShowBalloonTip(3500, "ClipLink · Можно вставлять",
-                        $"{kind} с «{sender.Name}» · {route}. Alt+{pasteKey} — вставить.", ToolTipIcon.Info);
+                    tray.ShowBalloonTip(3500, cachedContent[0] == Content.Files ? "ClipLink · Можно сохранить" : "ClipLink · Можно вставлять",
+                        $"{kind} с «{sender.Name}» · {route}. Alt+{pasteKey} — {(cachedContent[0] == Content.Files ? "сохранить" : "вставить")}.", ToolTipIcon.Info);
                 notified = item.Id;
             }
             return cachedContent;
@@ -779,12 +870,19 @@ sealed class MainWindow : Form
         bool active = connected && peers.Length > 0;
         modeDot.Fill = !signed ? Theme.Offline : !connected ? Theme.Warning : active ? Theme.Live : Color.FromArgb(154, 169, 171);
         modeText.Text = !signed ? "Не в аккаунте" : !connected ? linkState : active ? "Быстрый режим" : "Ожидание";
+        if (directMode.Checked) modeText.Text = "Только LAN";
         tray.Text = "ClipLink · " + modeText.Text;
-        if (active)
+        if (directMode.Checked)
+        {
+            banner.Recolor(Theme.Calm, Theme.Calm);
+            bannerTitle.Text = "Прямой обмен · только локальная сеть";
+            bannerText.Text = "Включите режим на обоих ПК и выберите адресата. Без связи с сервером отвязки не видны.";
+        }
+        else if (active)
         {
             banner.Recolor(Theme.AccentSoft, Theme.AccentSoft);
             bannerTitle.Text = "Быстрый режим · в сети: " + string.Join(", ", peers.Select(d => d.Name));
-            bannerText.Text = "Соединение открыто заранее — отправка и вставка срабатывают сразу.";
+            bannerText.Text = "Перед вставкой проверяем актуальность фрагмента.";
         }
         else if (signed && !connected)
         {
@@ -809,7 +907,7 @@ sealed class MainWindow : Form
         var shown = fragment;
         var content = cachedContent;
         bool has = shown != null && content != null && shown.Id == cachedId && deadline > DateTimeOffset.UtcNow;
-        quote.Visible = has && content![0] == Content.Text;
+        quote.Visible = has && content![0] is Content.Text or Content.Files;
         fragmentPicture.Visible = has && content![0] == Content.Png;
         copyFragment.Visible = fragmentHint.Visible = has;
         if (!has)
@@ -821,11 +919,19 @@ sealed class MainWindow : Form
         }
         fragmentMeta.Text = $"{shown!.Kind} с «{shown.Sender}» · {shown.Time:HH:mm} · {shown.Route} · {Ui.Size(shown.Bytes)}";
         fragmentHint.Text = $"или Alt+{pasteKey} в нужном окне";
-        if (content![0] == Content.Text)
+        copyFragment.Text = content![0] == Content.Files ? "Сохранить…" : "Скопировать в буфер";
+        if (content[0] == Content.Files)
+        {
+            fragmentHint.Text = $"или Alt+{pasteKey} — выбрать папку";
+            SetPicture(null);
+            fragmentText.Text = FileBundle.Preview(content);
+            return;
+        }
+        if (content[0] == Content.Text)
         {
             SetPicture(null);
             int length = Math.Min(content.Length - 1, 4000);
-            fragmentText.Text = Encoding.UTF8.GetString(content, 1, length).ReplaceLineEndings("\r\n");
+            fragmentText.Text = privateText.Checked ? "Текст скрыт · вставка доступна" : Encoding.UTF8.GetString(content, 1, length).ReplaceLineEndings("\r\n");
             return;
         }
         fragmentText.Clear();
@@ -860,7 +966,20 @@ sealed class MainWindow : Form
         old?.Dispose();
     }
 
-    private void CopyFragment()
+    private async Task SaveFiles(byte[] content, IWin32Window? owner)
+    {
+        if (session is not { } current) return;
+        var ct = current.Token;
+        try
+        {
+            var result = await WindowsClipboard.SaveFiles(content, owner, ct);
+            if (!ct.IsCancellationRequested) ShowStatus(result, owner == null);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception error) { ShowStatus(Friendly(error), true); }
+    }
+
+    private async Task CopyFragment()
     {
         if (cachedContent is not { } content || deadline <= DateTimeOffset.UtcNow)
         {
@@ -870,6 +989,7 @@ sealed class MainWindow : Form
         }
         try
         {
+            if (content[0] == Content.Files) { await SaveFiles(content, this); return; }
             WindowsClipboard.Put(content);
             ShowStatus("Фрагмент в буфере Windows — вставьте его Ctrl+V.");
         }
@@ -879,10 +999,16 @@ sealed class MainWindow : Form
         }
     }
 
+    private static string Speed(Envelope item, Stopwatch timer)
+    {
+        double bytesPerSecond = item.Data.Length / Math.Max(.001,timer.Elapsed.TotalSeconds);
+        return Ui.Size((int)Math.Min(int.MaxValue,bytesPerSecond)) + "/с";
+    }
+
     private void SetSendIdle()
     {
         sendIdle = true;
-        sendStatus.Text = $"Выделите текст или картинку в любом окне и нажмите Alt+{copyKey}.";
+        sendStatus.Text = $"Перетащите файлы сюда или выделите данные и нажмите Alt+{copyKey}.";
         sendMeter.Finish(0, Theme.Accent);
     }
 
@@ -899,12 +1025,13 @@ sealed class MainWindow : Form
     private void UpdateDevices()
     {
         UpdateMode();
+        RefreshTargets();
         var me = profile?.Session.Device;
         int count = Recipients().Length;
         deviceSummary.Text = profile is null ? "" :
             !connected ? "Список обновится после подключения к серверу." :
             count == 0 ? "Нет подтверждённых получателей в сети." :
-            $"Получателей в сети: {count} · фрагмент уходит всем сразу";
+            $"Получателей в сети: {count} · адресат выбирается на вкладке «Буфер»";
         var signature = string.Join("|", roster.Select(d => $"{d.Id}:{d.Name}:{d.Online}:{d.Approved}:{IsTrusted(d)}"));
         if (signature == deviceSignature) return;
         deviceSignature = signature;
@@ -932,9 +1059,16 @@ sealed class MainWindow : Form
             : (device.Online ? "В сети" : "Не в сети") + (trusted ? " · код сверен" : " · ждёт сверки кода");
 
         var info = Ui.Stack(Ui.Text(device.Name, 10f, FontStyle.Bold), Ui.Text(state, 8.5f, FontStyle.Regular, Theme.Muted));
+        if (device.Approved && self?.Approved == true && IsTrusted(device))
+        {
+            var rename = new LinkLabel { Text = "Переименовать", AutoSize = true,
+                LinkColor = Theme.Dark ? Theme.Live : Theme.Accent, Font = Ui.Font(8.5f) };
+            rename.LinkClicked += async (_,_) => await RenameDevice(device);
+            Ui.Append(info,rename);
+        }
         if (other && IsTrusted(device))
         {
-            var code = new LinkLabel { Text = "Показать код связи", AutoSize = true, LinkColor = Theme.Accent,
+            var code = new LinkLabel { Text = "Показать код связи", AutoSize = true, LinkColor = Theme.Dark ? Theme.Live : Theme.Accent,
                 Font = Ui.Font(8.5f), Margin = new Padding(0, 2, 0, 0) };
             code.LinkClicked += (_, _) => MessageBox.Show(this, PairCode(device), $"Код связи с «{device.Name}»");
             Ui.Append(info, code);
@@ -1097,7 +1231,7 @@ sealed class MainWindow : Form
 
     private static Card JournalCard(TransferEvent e)
     {
-        bool ok = e.Result is "Отправлено" or "Готово к вставке";
+        bool ok = e.Result is "Сохранено" or "Отправлено" or "Готово к вставке" or "Можно сохранить";
         bool incoming = e.Direction == "Получение";
         var kind = e.Kind == "—" ? "Фрагмент" : e.Kind;
         var (arrow, fill, ink) = !ok ? ("✕", Color.FromArgb(246, 230, 216), Theme.Danger)
@@ -1126,6 +1260,10 @@ sealed class MainWindow : Form
         }
         channelPlaceholder.Visible = true;
         channelMark = false;
+        receipt.Visible = false;
+        diagnostics.Text = "";
+        lastTransfer = "Передач за сеанс пока нет";
+        lastFailure = "";
         session?.Cancel();
         session?.Dispose();
         session = null;
@@ -1133,6 +1271,7 @@ sealed class MainWindow : Form
         connection = null;
         lan?.Dispose();
         lan = null;
+        directMode.Checked = false;
         lanPeers = [];
         key?.Dispose();
         key = null;
@@ -1144,6 +1283,8 @@ sealed class MainWindow : Form
         journal = null;
         journalStale = true;
         Ui.Clear(journalRows);
+        history.Checked = false;
+        ClearRecent();
         ownLatest = null;
         notified = null;
         lastSignal = null;
@@ -1157,7 +1298,7 @@ sealed class MainWindow : Form
 
     // ───────────── Hotkeys ─────────────
 
-    private async Task UseClipboard(int id)
+    private async Task UseClipboard(int id, string[]? dropped = null)
     {
         if (working) { ShowStatus("Предыдущая операция ещё выполняется.", true); return; }
         if (profile is not { } current || connection is not { } client || key is null || session is null)
@@ -1166,8 +1307,23 @@ sealed class MainWindow : Form
             return;
         }
 
-        var ct = session.Token;
+        var sessionToken = session.Token;
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+        var ct = operation.Token;
+        activeSend = operation;
+        stopSending.Visible = sending = id is 1 or 3 or 4;
+        var progress = new Progress<int>(value =>
+        {
+            if (activeSend != operation || ct.IsCancellationRequested) return;
+            if (value < 0) SetSend("Связь прервалась. Повторное подключение…",null);
+            else
+            {
+                sendStatus.Text = $"Передача · {value}%";
+                sendMeter.Finish(value / 100f, Theme.Accent);
+            }
+        });
         var target = WindowsClipboard.GetForegroundWindow();
+        directMode.Enabled = destination.Enabled = false;
         bool sendReported = false;
         working = true;
         try
@@ -1175,10 +1331,16 @@ sealed class MainWindow : Form
             if (id == 4)
             {
                 if (channel is null) throw new InvalidOperationException("Откройте вкладку «Каналы» и выберите адресата.");
-                await channel.SendSelection(target);
+                SetSend("Подготовка сообщения для канала…",null);
+                bool sent = await channel.SendSelection(target,ct,ConfirmText,progress);
+                if (sent) SetSend("Сообщение передано в канал.",Theme.Accent);
+                else SetSendIdle();
             }
             else if (id is 1 or 3)
             {
+                // Hold the chosen audience while an image or a folder is being packed.
+                var chosen = (destination.SelectedItem as Destination)?.Id;
+                var direct = directMode.Checked;
                 byte[]? screenshot = null;
                 if (id == 3)
                 {
@@ -1187,9 +1349,27 @@ sealed class MainWindow : Form
                     ct.ThrowIfCancellationRequested();
                     screenshot = await WindowsClipboard.CaptureImage(capture);
                 }
-                var content = screenshot ?? await WindowsClipboard.Copy(target, ct);
+                sentCount = 0;
+                receipt.Visible = false;
+                var selected = screenshot != null || dropped != null
+                    ? new WindowsClipboard.Selection(screenshot, dropped) : await WindowsClipboard.Copy(target, ct);
+                if (selected.Files is { } paths)
+                {
+                    if (paths.Length > FileBundle.MaxEntries) throw new InvalidDataException("Выберите не больше 512 объектов.");
+                    if (direct && paths.Length == 1 && File.Exists(paths[0]) && new FileInfo(paths[0]).Length >= Limits.Content - 4096)
+                    {
+                        await SendLarge(paths[0], chosen, progress, ct);
+                        return;
+                    }
+                    SetSend("Упаковка файлов…",null);
+                }
+                var content = selected.Data ?? await Task.Run(() => FileBundle.Pack(selected.Files!,ct),ct);
+                ct.ThrowIfCancellationRequested();
+                if (direct != directMode.Checked || chosen != (destination.SelectedItem as Destination)?.Id)
+                    throw new InvalidOperationException("Адресат изменился. Проверьте выбор и повторите отправку.");
                 var clock = Stopwatch.StartNew();
-                if (!live)
+                if (direct && chosen == null) throw new InvalidOperationException("Выберите один компьютер для прямой отправки.");
+                if (!direct && !live)
                 {
                     // Without live signals the roster may be stale: ask the server first.
                     var snapshot = await client.State(ct);
@@ -1197,22 +1377,66 @@ sealed class MainWindow : Form
                     roster = snapshot.Devices;
                     UpdateDevices();
                 }
-                var kind = content[0] == Content.Png ? "Изображение" : "Текст";
-                var peers = Connection.OnlineAudience(roster, current.Session.Device, IsTrusted);
+                var kind = Content.Kind(content);
+                var peers = (direct ? lanPeers : Connection.OnlineAudience(roster, current.Session.Device, IsTrusted))
+                    .Where(d => chosen == null || d.Id == chosen || d.Id == current.Session.Device).ToArray();
                 var recipients = peers.Where(d => d.Id != current.Session.Device).ToArray();
-                if (recipients.Length == 0 || !peers.Any(d => d.Id == current.Session.Device))
+                if (!direct && content[0] == Content.Files && recipients.Any(d => !d.Files))
+                    throw new InvalidOperationException("Выберите получателя с поддержкой файлов или обновите ClipLink и сервер.");
+                if (recipients.Length == 0 || !direct && !peers.Any(d => d.Id == current.Session.Device))
                 {
                     journal?.Add(new(Guid.NewGuid(), DateTimeOffset.Now, "Отправка", "—", kind, content.Length - 1, "—", "Нет получателей"));
                     SetSend("Некому отправить: подтверждённые компьютеры не в сети.", Theme.Warning);
                     sendReported = true;
                     throw new InvalidOperationException("Нет подтверждённых устройств в сети. Откройте ClipLink на другом компьютере и проверьте связь.");
                 }
-                // Compressed text only for devices that understand it.
-                var packed = Content.Pack(content, recipients.All(d => d.Protocol >= Wire.Protocol));
-                var item = Crypto.Encrypt(key!, current.Session.Device, packed, peers);
                 var names = string.Join(", ", recipients.Select(d => d.Name));
+                if (content[0] == Content.Text && !ConfirmText(names))
+                {
+                    ShowStatus("Отправка текста отменена.");
+                    return;
+                }
+                ct.ThrowIfCancellationRequested();
+                // Compressed text only for devices that understand it.
+                var item = await Task.Run(() =>
+                {
+                    using var local = Crypto.NewKey();
+                    local.ImportPkcs8PrivateKey(current.PrivateKey, out _);
+                    var packed = Content.Pack(content, recipients.All(d => d.Protocol >= Wire.Protocol));
+                    return Crypto.Encrypt(local, current.Session.Device, packed, peers);
+                }, ct);
+                ct.ThrowIfCancellationRequested();
                 SetSend($"{kind} · {Ui.Size(content.Length - 1)} → {names}…", null);
                 ShowStatus("Отправка фрагмента…");
+                if (direct != directMode.Checked || recipients.Any(r => !(direct ? lanPeers : roster)
+                        .Any(d => d.Id == r.Id && d.PublicKey == r.PublicKey && d.Approved && (direct || d.Online) && IsTrusted(d))))
+                    throw new InvalidOperationException("Связь с адресатом изменилась. Проверьте выбор и повторите отправку.");
+                if (direct)
+                {
+                    bool delivered = false;
+                    int attempts = content[0] == Content.Files ? 3 : 1;
+                    for (int i = 0; i < attempts; i++)
+                    {
+                        if (i > 0)
+                        {
+                            SetSend("Повторная отправка по LAN…",null);
+                            await Task.Delay(1000 * i,ct);
+                        }
+                        if (lan == null || !lanPeers.Any(d => d.Id == recipients[0].Id && IsTrusted(d))) break;
+                        if (await lan.SendDirect(item,recipients[0].Id,ct,progress)) { delivered = true; break; }
+                    }
+                    if (!delivered) throw new InvalidOperationException("Нет подтверждения от ПК. Проверьте локальный режим на обоих устройствах.");
+                    ct.ThrowIfCancellationRequested();
+                    journal?.Add(new(item.Id,DateTimeOffset.Now,"Отправка",names,kind,content.Length-1,"Прямая LAN","Отправлено"));
+                    lastTransfer = $"Прямая LAN · {Ui.Size(content.Length - 1)} · {Speed(item,clock)}";
+                    SetSend($"Отправлено → {names} · LAN · {Ui.Size(content.Length-1)} · {clock.ElapsedMilliseconds} мс · {Speed(item, clock)}",Theme.Accent);
+                    receipt.Text = "Получение по LAN подтверждено";
+                    receipt.Visible = true;
+                    ShowStatus("Доставка по LAN подтверждена.");
+                    return;
+                }
+                var localRecipients = new List<Guid>();
+                sentCount = recipients.Length;
                 ownLatest = item.Id;
                 Task<Envelope>? prepared = null;
                 try
@@ -1221,42 +1445,62 @@ sealed class MainWindow : Form
                     {
                         // Announce and try the local network at the same time, then upload only a link.
                         var begin = client.Begin(item.Id, ct);
-                        prepared = lan.Prepare(item, current.Session.Device, ct);
+                        prepared = lan.Prepare(item, current.Session.Device, ct, localRecipients,progress);
                         await Task.WhenAll(begin, prepared);
-                        await client.Publish(await prepared, true, ct);
+                        if (content[0] == Content.Files) await client.PublishFile(await prepared,true,ct,localRecipients,progress);
+                        else await client.Publish(await prepared, true, ct, localRecipients);
                     }
+                    else if (content[0] == Content.Files) await client.PublishFile(item,false,ct,null,progress);
                     else await client.Publish(item, false, ct);
                 }
-                catch (Exception error) when (!ct.IsCancellationRequested)
+                catch (Exception error)
                 {
+                    _ = client.Abort(item.Id);
+                    ct.ThrowIfCancellationRequested();
                     journal?.Add(new(item.Id, DateTimeOffset.Now, "Отправка", names, kind, content.Length - 1, "—", "Ошибка отправки"));
                     SetSend("Не отправлено. " + Friendly(error), Theme.Warning);
                     sendReported = true;
                     throw;
                 }
                 ct.ThrowIfCancellationRequested();
-                var route = prepared != null && LanTransfer.IsMarker((await prepared).Data) ? "Локальная сеть" : "VPS";
+                var route = prepared != null && LanTransfer.IsMarker((await prepared).Data) ? "Локальная сеть" : localRecipients.Count > 0 ? "LAN + VPS" : "VPS";
                 journal?.Add(new(item.Id, DateTimeOffset.Now, "Отправка", names, kind, content.Length - 1, route, "Отправлено"));
-                var seconds = clock.Elapsed.TotalSeconds.ToString("0.0", Russian);
-                SetSend($"Отправлено → {names} · {kind.ToLowerInvariant()}, {Ui.Size(content.Length - 1)} · {seconds} с · {route.ToLowerInvariant()}", Theme.Accent);
+                var seconds = clock.Elapsed.TotalSeconds.ToString("0.00", Russian);
+                lastTransfer = $"{route} · {Ui.Size(content.Length - 1)} · {Speed(item,clock)}";
+                SetSend($"Отправлено → {names} · {kind.ToLowerInvariant()}, {Ui.Size(content.Length - 1)} · {seconds} с · {Speed(item,clock)} · {route.ToLowerInvariant()}", Theme.Accent);
                 ShowStatus($"Отправлено · {route} → {names}");
             }
             else
             {
                 ShowStatus("Получение фрагмента…");
-                var content = FreshCache() ?? await ReadLatest(client, ct, forPaste: true);
+                var content = directMode.Checked ? (deadline > DateTimeOffset.UtcNow ? cachedContent : null) : await CheckedPaste(client, target, ct);
                 if (content is null) throw new InvalidOperationException("Нет доступного фрагмента. Повторите отправку с другого ПК.");
+                if (content[0] == Content.Files)
+                {
+                    if (WindowsClipboard.GetForegroundWindow() != target)
+                        throw new InvalidOperationException("Активное окно сменилось. Повторите сохранение.");
+                    await SaveFiles(content, null);
+                    return;
+                }
                 var pasted = await WindowsClipboard.Paste(target, content, ct);
                 ShowStatus(pasted ? "Фрагмент вставлен." : "Фрагмент в буфере Windows. Нажмите Ctrl+V.", !pasted);
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            if (!sessionToken.IsCancellationRequested)
+            {
+                SetSend("Передача остановлена.", Theme.Warning);
+                ShowStatus("Передача остановлена.");
+            }
+        }
         catch (Exception error)
         {
-            if (id is 1 or 3 && !sendReported) SetSend(Friendly(error), Theme.Warning);
+            lastFailure = Friendly(error);
+            if (id is 1 or 3 or 4 && !sendReported) SetSend(Friendly(error), Theme.Warning);
             ShowStatus(Friendly(error), true);
         }
-        finally { working = false; }
+        finally { activeSend = null; stopSending.Visible = sending = false; working = false; directMode.Enabled = destination.Enabled = true; channel?.ResumeInbox(); }
     }
 
     private void ShowStatus(string message, bool notify = false)
@@ -1344,9 +1588,16 @@ sealed class MainWindow : Form
         catch (Exception error) { ShowStatus(error.Message); }
     }
 
+    private static RegistryKey? ReadSettings(string path)
+    {
+        try { return Registry.CurrentUser.OpenSubKey(path); }
+        catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        { return null; }
+    }
+
     private void BindKeys()
     {
-        using (var settings = Registry.CurrentUser.OpenSubKey(SettingsKey))
+        using (var settings = ReadSettings(SettingsKey))
         {
             copyKey = ReadKey(settings, "Copy", Keys.C);
             pasteKey = ReadKey(settings, "Paste", Keys.V);
@@ -1372,7 +1623,8 @@ sealed class MainWindow : Form
         keycaps.Text = $"Alt+{copyKey} — отправить   ·   Alt+{pasteKey} — вставить   ·   Alt+{captureKey} — область экрана   ·   Alt+Shift+C — в канал";
         if (sendIdle) SetSendIdle();
         if (fragment is null) RenderFragment();
-        else fragmentHint.Text = $"или Alt+{pasteKey} в нужном окне";
+        else fragmentHint.Text = cachedContent?[0] == Content.Files
+            ? $"или Alt+{pasteKey} — выбрать папку" : $"или Alt+{pasteKey} в нужном окне";
     }
 
     private void TakeKey(string setting, Keys pressed)
@@ -1382,6 +1634,14 @@ sealed class MainWindow : Form
         var taken = new[] { ("Copy", copyKey, "отправка"), ("Paste", pasteKey, "вставка"), ("Capture", captureKey, "снимок области") }
             .FirstOrDefault(k => k.Item1 != setting && k.Item2 == pressed);
         if (taken.Item1 != null) { ShowStatus($"Alt+{pressed} уже занята: {taken.Item3}. Выберите другую букву."); return; }
+        var binding = setting switch { "Copy" => 1, "Paste" => 2, _ => 3 };
+        var original = binding switch { 1 => copyKey, 2 => pasteKey, _ => captureKey };
+        if (session != null && !hotkeys.Bind(binding, pressed))
+        {
+            hotkeys.Bind(binding, original);
+            ShowStatus($"Alt+{pressed} занято другой программой. Выберите другую букву.");
+            return;
+        }
         try
         {
             using var settings = Registry.CurrentUser.CreateSubKey(SettingsKey);
@@ -1391,7 +1651,7 @@ sealed class MainWindow : Form
             settings.SetValue("Capture", (int)captureKey);
             settings.SetValue(setting, (int)pressed);
         }
-        catch (Exception error) { ShowStatus(error.Message); EndCapture(); return; }
+        catch (Exception error) { if (session != null) hotkeys.Bind(binding,original); ShowStatus(error.Message); EndCapture(); return; }
         capturing = null;
         EndCapture();
         BindKeys();
@@ -1420,6 +1680,8 @@ sealed class MainWindow : Form
             expiry.Dispose();
             SystemEvents.PowerModeChanged -= PowerChanged;
             System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged -= NetworkAvailability;
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= AddressChanged;
+            networkDelay.Dispose();
             lifetime.Cancel();
             lifetime.Dispose();
             StopSession();

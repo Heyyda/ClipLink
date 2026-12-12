@@ -47,7 +47,8 @@ sealed class Hotkeys : NativeWindow, IDisposable
 
 static class WindowsClipboard
 {
-    public static async Task<byte[]> Copy(IntPtr target, CancellationToken ct)
+    internal sealed record Selection(byte[]? Data, string[]? Files);
+    public static async Task<Selection> Copy(IntPtr target, CancellationToken ct)
     {
         await WaitForAltRelease(ct);
         var sequence = GetClipboardSequenceNumber();
@@ -60,15 +61,42 @@ static class WindowsClipboard
             try
             {
                 var copied = GetClipboardSequenceNumber();
+                if (Clipboard.ContainsFileDropList())
+                {
+                    var paths = Clipboard.GetFileDropList().Cast<string>().Take(FileBundle.MaxEntries + 1).ToArray();
+                    if (GetClipboardSequenceNumber() != copied || GetForegroundWindow() != target) break;
+                    return new(null,paths);
+                }
                 var (result, image) = Read();
                 if (GetClipboardSequenceNumber() != copied) { image?.Dispose(); break; }
-                if (result is not null) return result;
+                if (result is not null) return new(result,null);
                 // Encoding a large bitmap takes a while; the window stays responsive meanwhile.
-                using (image) return await Task.Run(() => EncodeImage(image!), ct);
+                using (image) return new(await Task.Run(() => EncodeImage(image!), ct),null);
             }
             catch (ExternalException) { }
         }
         throw new InvalidOperationException("Выделение не скопировалось.");
+    }
+
+    private static bool saving;
+    internal static async Task<string> SaveFiles(byte[] data, IWin32Window? owner, CancellationToken ct)
+    {
+        if (saving) return "Сохранение уже выполняется.";
+        saving = true;
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            using var dialog = new FolderBrowserDialog
+            {
+                Description = "Выберите папку для нового каталога ClipLink",
+                UseDescriptionForTitle = true
+            };
+            if (dialog.ShowDialog(owner) != DialogResult.OK) return "Сохранение отменено.";
+            var path = dialog.SelectedPath;
+            var result = await Task.Run(() => FileBundle.Save(data, path, ct), ct);
+            return "Сохранено в " + result;
+        }
+        finally { saving = false; }
     }
 
     public static async Task<bool> Paste(IntPtr target, byte[] content, CancellationToken ct)

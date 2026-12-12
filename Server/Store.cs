@@ -7,11 +7,11 @@ sealed class Store
 {
     private readonly object gate = new();
     private readonly SqliteConnection db;
-    private readonly Dictionary<(long, Guid), (int All, int Modern)> online = new();
+    private readonly Dictionary<(long, Guid), (int All, int Modern, int Files)> online = new();
     private readonly Dictionary<long, uint> rosters = new();
     private readonly Dictionary<Guid, uint> channels = new();
     private readonly Dictionary<long, TaskCompletionSource> changes = new();
-    private readonly Dictionary<long, (Envelope Item, DateTimeOffset Expires)> clipboard = new();
+    private readonly Dictionary<long, (Envelope Item, DateTimeOffset Expires, HashSet<Guid>? Local, byte[]? Marker, HashSet<Guid> Received)> clipboard = new();
     private readonly Dictionary<long, (Guid Id, Guid Sender, DateTimeOffset Expires)> pending = new();
     private const int MaximumBufferedBytes = 48 * 1024 * 1024;
     private const int LifetimeSeconds = 600;
@@ -80,6 +80,12 @@ sealed class Store
                 if (insert.ExecuteScalar() is not long id) return (null, "Этот логин уже занят.");
                 account = id;
             }
+            if (!register)
+            {
+                using var check = Query("SELECT 1 FROM accounts WHERE id=$id AND password=$hash", ("$id",account), ("$hash",hash));
+                check.Transaction = transaction;
+                if (check.ExecuteScalar() is null) return (null, "Повторите вход.");
+            }
             using var count = Query("SELECT count(*) FROM devices WHERE account=$account", ("$account", account));
             count.Transaction = transaction;
             if ((long)count.ExecuteScalar()! >= Limits.Devices)
@@ -112,16 +118,75 @@ sealed class Store
         }
     }
 
+    private readonly Dictionary<Guid, (byte[] Key, DateTimeOffset Until)> challenges = new();
+    public PasswordChallenge? Challenge((long Account, Guid Device) who)
+    {
+        lock (gate)
+        {
+            if (!Exists(who, true) || challenges.Count >= 256) return null;
+            using var ephemeral = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+            var point = ephemeral.ExportParameters(false).Q;
+            if (challenges.Remove(who.Device, out var old)) CryptographicOperations.ZeroMemory(old.Key);
+            challenges[who.Device] = (ephemeral.ExportPkcs8PrivateKey(), DateTimeOffset.UtcNow.AddMinutes(1));
+            return new(Convert.ToBase64String([..point.X!, ..point.Y!]));
+        }
+    }
+
+    public bool ChangePassword((long Account, Guid Device) who, PasswordChange input)
+    {
+        if (input.Password is not { Length: >= 12 and <= 256 } || input.Proof is not { Length: 32 }) return false;
+        byte[] ephemeral;
+        string remote;
+        lock (gate)
+        {
+            if (!Exists(who,true) || !challenges.Remove(who.Device, out var challenge)) return false;
+            ephemeral = challenge.Key;
+            if (challenge.Until <= DateTimeOffset.UtcNow) { CryptographicOperations.ZeroMemory(ephemeral); return false; }
+            remote = Devices(who.Account).Single(d => d.Id == who.Device).PublicKey;
+        }
+        using var key = ECDiffieHellman.Create();
+        try { key.ImportPkcs8PrivateKey(ephemeral, out _); }
+        finally { CryptographicOperations.ZeroMemory(ephemeral); }
+        if (!CryptographicOperations.FixedTimeEquals(input.Proof, PasswordProof.Make(key, remote, who.Device, input.Password)))
+            return false;
+        byte[] salt = RandomNumberGenerator.GetBytes(16);
+        var hash = Rfc2898DeriveBytes.Pbkdf2(input.Password, salt, 600_000, HashAlgorithmName.SHA256, 32);
+        lock (gate)
+        {
+            if (!Exists(who,true)) return false;
+            using var update = Query("UPDATE accounts SET salt=$salt,password=$hash WHERE id=$id",
+                ("$salt", salt), ("$hash", hash), ("$id", who.Account));
+            return update.ExecuteNonQuery() == 1;
+        }
+    }
+
     public bool IsApproved((long Account, Guid Device) who)
     {
         lock (gate) return Exists(who, approved: true);
+    }
+
+    private bool Waiting(long account) => pending.TryGetValue(account, out var ticket) &&
+        ticket.Expires > DateTimeOffset.UtcNow;
+
+    private Guid? Visible((long Account, Guid Device) who) =>
+        !Waiting(who.Account) && Current(who.Account) is { } current && current.Item.Keys.ContainsKey(who.Device)
+            ? current.Item.Id : null;
+
+    public void Abort((long Account, Guid Device) who, Guid id)
+    {
+        lock (gate)
+        {
+            if (!pending.TryGetValue(who.Account, out var t) || t.Id != id || t.Sender != who.Device) return;
+            pending.Remove(who.Account);
+            Notify(who.Account);
+        }
     }
 
     public State? Read((long Account, Guid Device) who)
     {
         lock (gate)
         {
-            return Exists(who) ? new(Devices(who.Account), Current(who.Account)?.Item.Id) : null;
+            return Exists(who) ? new(Devices(who.Account), Visible(who)) : null;
         }
     }
 
@@ -130,13 +195,12 @@ sealed class Store
         lock (gate)
         {
             if (!Exists(who, approved: true)) return (null, null, false);
-            if (Current(who.Account) is not { } current)
-                return (null, null, pending.TryGetValue(who.Account, out var transfer) &&
-                    transfer.Expires > DateTimeOffset.UtcNow);
-            var (item, expires) = current;
+            if (Waiting(who.Account)) return (null, null, true);
+            if (Current(who.Account) is not { } current) return (null, null, false);
+            var (item, expires, local, marker, _) = current;
             var seconds = (int)Math.Ceiling((expires - DateTimeOffset.UtcNow).TotalSeconds);
             return (item.Id, item.Keys.TryGetValue(who.Device, out var key)
-                ? new(item.Id, item.Sender, item.Data, key, seconds) : null, false);
+                ? new(item.Id, item.Sender, local?.Contains(who.Device) == true ? marker! : item.Data, key, seconds) : null, false);
         }
     }
 
@@ -145,15 +209,16 @@ sealed class Store
         lock (gate)
         {
             if (id == Guid.Empty || !Exists(who, approved: true)) return false;
+            if (Current(who.Account)?.Item.Id == id) return false;
             if (pending.Count >= 256 && !pending.ContainsKey(who.Account)) return false;
-            clipboard.Remove(who.Account);
+            // Keep the previous value hidden until commit or rollback.
             pending[who.Account] = (id, who.Device, DateTimeOffset.UtcNow.AddSeconds(Limits.TransferTimeoutSeconds + 15));
             Notify(who.Account);
             return true;
         }
     }
 
-    public bool Publish((long Account, Guid Device) who, Envelope item)
+    public bool Publish((long Account, Guid Device) who, Envelope item, HashSet<Guid>? local = null)
     {
         if (item.Sender != who.Device || item.Id == Guid.Empty ||
             item.Data is null || item.Data.Length is < 29 or > Limits.Content + 29 ||
@@ -181,7 +246,8 @@ sealed class Store
                 clipboard.Remove(oldest);
                 Notify(oldest);
             }
-            clipboard[who.Account] = (item, now.AddSeconds(LifetimeSeconds));
+            byte[]? marker = local?.Count > 0 ? [.."ClipLink/LAN/v1!"u8, ..SHA256.HashData(item.Data)] : null;
+            clipboard[who.Account] = (item, now.AddSeconds(LifetimeSeconds), local, marker, new());
             Notify(who.Account);
             return true;
         }
@@ -208,6 +274,32 @@ sealed class Store
         }
     }
 
+    public bool Received((long Account, Guid Device) who, Guid id)
+    {
+        lock (gate)
+        {
+            if (!Exists(who, approved:true) || Current(who.Account) is not { } entry ||
+                entry.Item.Id != id || entry.Item.Sender == who.Device || !entry.Item.Keys.ContainsKey(who.Device)) return false;
+            if (entry.Received.Add(who.Device)) Notify(who.Account);
+            return true;
+        }
+    }
+
+    public bool Rename((long Account, Guid Device) who, Guid id, string? value)
+    {
+        var name = value?.Trim();
+        if (name is not { Length: >= 1 and <= 60 } || name.Any(char.IsControl)) return false;
+        lock (gate)
+        {
+            if (!Exists(who,approved:true)) return false;
+            using var update = Query("UPDATE devices SET name=$name WHERE account=$account AND id=$id AND approved=1",
+                ("$name",name),("$account",who.Account),("$id",id.ToString()));
+            if (update.ExecuteNonQuery() != 1) return false;
+            Roster(who.Account);
+            return true;
+        }
+    }
+
     public bool Approve((long Account, Guid Device) who, Guid id)
     {
         lock (gate)
@@ -221,15 +313,16 @@ sealed class Store
         }
     }
 
-    public void Presence((long Account, Guid Device) who, int delta, bool modern)
+    public void Presence((long Account, Guid Device) who, int delta, bool modern, bool files)
     {
         lock (gate)
         {
-            var (all, current) = online.GetValueOrDefault(who);
+            var (all, current, capable) = online.GetValueOrDefault(who);
             all += delta;
             if (modern) current += delta;
+            if (files) capable += delta;
             if (all <= 0) online.Remove(who);
-            else online[who] = (all, Math.Max(0, current));
+            else online[who] = (all, Math.Max(0, current), Math.Max(0, capable));
             Roster(who.Account);
         }
     }
@@ -240,10 +333,12 @@ sealed class Store
         lock (gate)
         {
             if (!Exists(who)) return null;
-            var latest = Current(who.Account)?.Item.Id;
+            var latest = Visible(who);
             bool waiting = latest is null && pending.TryGetValue(who.Account, out var transfer) &&
                 transfer.Expires > DateTimeOffset.UtcNow;
-            return new(rosters.GetValueOrDefault(who.Account), latest, waiting, channels.GetValueOrDefault(who.Device));
+            byte received = latest != null && clipboard.TryGetValue(who.Account,out var entry) && entry.Item.Sender == who.Device
+                ? (byte)entry.Received.Count : (byte)0;
+            return new(rosters.GetValueOrDefault(who.Account), latest, waiting, channels.GetValueOrDefault(who.Device), received);
         }
     }
 
@@ -282,6 +377,11 @@ sealed class Store
     {
         lock (gate)
         {
+            foreach (var pair in challenges.Where(p => p.Value.Until <= DateTimeOffset.UtcNow).ToArray())
+            {
+                CryptographicOperations.ZeroMemory(pair.Value.Key);
+                challenges.Remove(pair.Key);
+            }
             foreach (var account in clipboard.Keys.ToArray()) Current(account);
             foreach (var account in pending.Where(p => p.Value.Expires <= DateTimeOffset.UtcNow)
                 .Select(p => p.Key).ToArray())
@@ -294,7 +394,7 @@ sealed class Store
         }
     }
 
-    private (Envelope Item, DateTimeOffset Expires)? Current(long account)
+    private (Envelope Item, DateTimeOffset Expires, HashSet<Guid>? Local, byte[]? Marker, HashSet<Guid> Received)? Current(long account)
     {
         if (!clipboard.TryGetValue(account, out var current)) return null;
         if (current.Expires > DateTimeOffset.UtcNow) return current;
@@ -314,7 +414,7 @@ sealed class Store
             var id = Guid.Parse(rows.GetString(0));
             var presence = online.GetValueOrDefault((account, id));
             result.Add(new(id, rows.GetString(1), rows.GetString(2), presence.All > 0, rows.GetBoolean(3),
-                presence.Modern > 0 ? Wire.Protocol : 0));
+                presence.Modern > 0 ? Wire.Protocol : 0, presence.All > 0 && presence.Files == presence.All));
         }
         return result.ToArray();
     }

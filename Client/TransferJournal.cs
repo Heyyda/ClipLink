@@ -28,6 +28,15 @@ internal sealed class TransferJournal
         { Warning = "Предыдущие записи журнала недоступны."; }
     }
 
+    internal void Clear()
+    {
+        File.Delete(path);
+        File.Delete(path + ".tmp");
+        events.Clear();
+        Warning = null;
+        Changed?.Invoke();
+    }
+
     internal void Add(TransferEvent entry)
     {
         int index = events.FindIndex(e => e.Id == entry.Id && e.Direction == entry.Direction);

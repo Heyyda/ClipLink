@@ -8,12 +8,13 @@
     <AssemblyName>ClipLink</AssemblyName>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon>ClipLink.ico</ApplicationIcon>
-    <Version>0.6.0</Version>
+    <Version>0.7.0</Version>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Shared/ChannelWire.cs" Link="ChannelWire.cs" />
     <Compile Include="../Shared/Protocol.cs" Link="Protocol.cs" />
   </ItemGroup>
   <Target Name="PublishRuntimeNotices" AfterTargets="Publish">

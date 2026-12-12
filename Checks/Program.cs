@@ -5,11 +5,12 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using ClipLink;
 
-if (args is ["--channel", var address]) { await ChannelChecks.Run(address); return; }
+if (args is ["--files"]) { FileChecks.Run(); return; }
+if (args is ["--channel", var address, ..]) { await ChannelChecks.Run(address, args.Contains("--expiry")); return; }
 
-if (args is ["--lan"])
+if (args is ["--lan", ..])
 {
-    await LanChecks.Run();
+    await LanChecks.Run(args.Contains("--large"));
     return;
 }
 
@@ -37,6 +38,7 @@ await Expect(right, HttpMethod.Delete, $"devices/{left.Device}", HttpStatusCode.
 await Expect(right, HttpMethod.Post, $"devices/{right.Device}/approve", HttpStatusCode.Forbidden);
 await Expect(right, HttpMethod.Post, $"latest/{Guid.NewGuid()}", HttpStatusCode.BadRequest);
 
+await Expect(right,HttpMethod.Post,"password/challenge",HttpStatusCode.Forbidden);
 using var events = new ClientWebSocket();
 events.Options.SetRequestHeader("Authorization", "Bearer " + right.Token);
 var ws = new UriBuilder(new Uri(http.BaseAddress, "events"))
@@ -61,9 +63,11 @@ await Transfer(left, leftKey, laptop, right, rightKey, desktop, RandomNumberGene
 // Version 2: binary transfer, signals, interoperability with version 1 and compression.
 using var modern = new ClientWebSocket();
 modern.Options.SetRequestHeader("Authorization", "Bearer " + left.Token);
-await modern.ConnectAsync(new UriBuilder(new Uri(http.BaseAddress, "events?v=2")) { Scheme = ws.Scheme }.Uri, time.Token);
+await modern.ConnectAsync(new UriBuilder(new Uri(http.BaseAddress, "events?v=2&files=1&receipts=1")) { Scheme = ws.Scheme }.Uri, time.Token);
 var first = await NextSignal();
 Require((await State(right)).Devices.Single(d => d.Id == left.Device).Protocol == Wire.Protocol, "protocol announced");
+var devices = (await State(right)).Devices;
+Require(devices.Single(d => d.Id == left.Device).Files && !devices.Single(d => d.Id == right.Device).Files, "file capability");
 await Event();
 var sample = new byte[] { 1 }.Concat(System.Text.Encoding.UTF8.GetBytes(string.Concat(Enumerable.Range(0, 20000)
     .Select(i => $"Строка {i}: артикул {i * 7 % 1000}, количество {i % 13}{Environment.NewLine}")))).ToArray();
@@ -83,8 +87,93 @@ Require(viaV1.Data.SequenceEqual(viaV2.Data) && viaV2.Id == binaryItem.Id && via
 Require(Content.Unpack(Crypto.Decrypt(rightKey, right.Device, laptop, viaV2)).SequenceEqual(sample), "binary payload");
 using (var unchanged = await Send(right, HttpMethod.Get, $"v2/latest?known={binaryItem.Id}"))
     Require(unchanged.StatusCode == HttpStatusCode.NotModified, "v2 not modified");
+await Expect(outsider,HttpMethod.Post,$"received/{binaryItem.Id}",HttpStatusCode.NotFound);
+await Expect(left,HttpMethod.Post,$"received/{binaryItem.Id}",HttpStatusCode.NotFound);
+await Expect(right,HttpMethod.Post,$"received/{binaryItem.Id}",HttpStatusCode.NoContent);
+await Expect(right,HttpMethod.Post,$"received/{binaryItem.Id}",HttpStatusCode.NoContent);
+var receipt = await NextSignal();
+while (receipt.Received == 0) receipt = await NextSignal();
+Require(receipt.Latest == binaryItem.Id && receipt.Received == 1, "one receipt per recipient");
+Require(Wire.Decode(Wire.Encode(receipt))?.Received == 0, "legacy event size");
+await Expect(outsider,HttpMethod.Post,$"devices/{right.Device}/name",HttpStatusCode.BadRequest,new DeviceName("Wrong"));
+using (var deviceClient = new Connection(http.BaseAddress!.ToString(),left.Token))
+{
+    await deviceClient.Rename(right.Device,"Кабинет",time.Token);
+    Require((await deviceClient.State(time.Token)).Devices.Single(d=>d.Id == right.Device).Name == "Кабинет","rename");
+    Require(await deviceClient.Probe(time.Token) >= 0,"health probe");
+}
+Console.WriteLine("PASS receipts, legacy signals, rename isolation and manual probe");
 var stranger = new Device(outsider.Device, "Other", Crypto.PublicKey(outsiderKey), true, true);
 await Upload(left, Crypto.Encrypt(leftKey, laptop.Id, text, [laptop, stranger]), false, HttpStatusCode.BadRequest);
+Require((await BinaryDelivery(right,null)).Id == binaryItem.Id, "failed publish restores previous fragment");
+var ticket = Guid.NewGuid();
+await Expect(left,HttpMethod.Post,$"latest/{ticket}",HttpStatusCode.NoContent);
+await Expect(right,HttpMethod.Delete,$"v2/latest/{ticket}",HttpStatusCode.NoContent);
+await Expect(right,HttpMethod.Get,"v2/latest",HttpStatusCode.Accepted);
+var waiting = Send(right,HttpMethod.Get,"v2/latest?wait=1");
+await Task.Delay(80);
+await Expect(left,HttpMethod.Delete,$"v2/latest/{ticket}",HttpStatusCode.NoContent);
+using(var restored = await waiting) Require(restored.StatusCode == HttpStatusCode.OK, "cancel wakes waiting recipient");
+var rollbackId = Guid.NewGuid();
+await Expect(left,HttpMethod.Post,$"latest/{rollbackId}",HttpStatusCode.NoContent);
+var waitingPaste = Send(right,HttpMethod.Get,$"v2/latest?wait=1&previous={binaryItem.Id}");
+await Task.Delay(150);
+await Expect(left,HttpMethod.Delete,$"v2/latest/{rollbackId}",HttpStatusCode.NoContent);
+using(var cancelled = await waitingPaste) Require(cancelled.StatusCode == HttpStatusCode.Conflict,"avoid stale paste on rollback");
+var privateItem = Crypto.Encrypt(leftKey,laptop.Id,text,[laptop]);
+await Upload(left,privateItem,false,HttpStatusCode.NoContent);
+Require((await State(right)).Latest == null, "no fragment signal without a key");
+await Expect(right,HttpMethod.Get,"v2/latest",HttpStatusCode.NoContent);
+var mixed = Crypto.Encrypt(leftKey,laptop.Id,text,[laptop,desktop]);
+await Upload(left,mixed,false,HttpStatusCode.NoContent,desktop.Id);
+var localMarker = await BinaryDelivery(right,null);
+Require(LanTransfer.IsMarker(localMarker.Data) &&
+    localMarker.Data.AsSpan(16).SequenceEqual(SHA256.HashData(mixed.Data)) &&
+    (await BinaryDelivery(left,null)).Data.SequenceEqual(mixed.Data), "mixed LAN and relay routing");
+Console.WriteLine("PASS rollback, wait, recipient isolation and mixed routes");
+var bundle = FileChecks.Run();
+await Upload(right, Crypto.Encrypt(rightKey,desktop.Id,bundle,[laptop,desktop]), false, HttpStatusCode.NoContent);
+var receivedFiles = await BinaryDelivery(left,null);
+Require(Content.Unpack(Crypto.Decrypt(leftKey,left.Device,desktop,receivedFiles)).SequenceEqual(bundle), "files via relay");
+if (args.Contains("--stress") && http.BaseAddress!.IsLoopback)
+{
+    var blob = RandomNumberGenerator.GetBytes(Limits.Content);
+    // Exercise the reverse direction so the concurrent sender keeps its production rate limit.
+    using var transmitter = new Connection(http.BaseAddress.ToString(), right.Token);
+    using var receiver = new Connection(http.BaseAddress.ToString(), left.Token);
+    var streamed = Crypto.Encrypt(rightKey,desktop.Id,blob,[laptop,desktop]);
+    int progress = 0;
+    bool dropped = false, retried = false;
+    await transmitter.PublishFile(streamed, false, time.Token, null, new InlineProgress(p =>
+    {
+        if (p >= 15 && !dropped) { dropped = true; throw new IOException("Simulated dropped HTTP upload"); }
+        if (p == -1) retried = true;
+        progress = p;
+    }));
+    Require(dropped && retried && progress == 99,"interrupted HTTP upload and progress");
+    var read = await receiver.Latest(null, time.Token);
+    Require(read.Item?.Id == streamed.Id && Crypto.Decrypt(leftKey,laptop.Id,desktop,read.Item).SequenceEqual(blob),
+        "streaming client payload");
+    Require((await receiver.Latest(streamed.Id,time.Token)).Unchanged, "streaming client cache");
+    Console.WriteLine("PASS interrupted HTTP upload, streaming client 8 MiB and 304");
+    var competing = Enumerable.Range(0,6).Select(_ => Crypto.Encrypt(leftKey,laptop.Id,blob,[laptop,desktop])).ToArray();
+    var uploads = competing.Select(async e =>
+    {
+        using var r = new HttpRequestMessage(HttpMethod.Post,$"v2/latest/{e.Id}");
+        r.Headers.Authorization = new("Bearer",left.Token);
+        r.Content = new ByteArrayContent(Wire.Upload(e));
+        using var result = await http.SendAsync(r);
+        Require(result.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NoContent,"concurrent status");
+        return (e.Id,result.IsSuccessStatusCode);
+    });
+    var outcomes = await Task.WhenAll(uploads);
+    var last = await BinaryDelivery(right,null);
+    Require(outcomes.Any(r => r.Id == last.Id && r.IsSuccessStatusCode) &&
+        Crypto.Decrypt(rightKey,desktop.Id,laptop,last).SequenceEqual(blob),"concurrent winner intact");
+    for(int i=0;i<40;i++)
+        await Upload(left,Crypto.Encrypt(leftKey,laptop.Id,text,[laptop,desktop]),false,HttpStatusCode.NoContent);
+    Console.WriteLine("PASS concurrent 6 × 8 MiB, 40 small uploads");
+}
 var stale = Crypto.Encrypt(leftKey, laptop.Id, text, [laptop, desktop]);
 await Expect(left, HttpMethod.Post, $"latest/{stale.Id}", HttpStatusCode.NoContent);
 await Expect(right, HttpMethod.Post, $"latest/{Guid.NewGuid()}", HttpStatusCode.NoContent);
@@ -96,7 +185,11 @@ foreach (var size in new[] { 64 * 1024, 1024 * 1024, Limits.Content })
     for (int run = 0; run < 3; run++)
     {
         var clock = Stopwatch.StartNew();
-        await Transfer(left, leftKey, laptop, right, rightKey, desktop, payload, quiet: true);
+        var original = Crypto.Encrypt(leftKey, laptop.Id, payload, [laptop, desktop]);
+        await Expect(left, HttpMethod.Post, $"latest/{original.Id}", HttpStatusCode.NoContent);
+        await Expect(left, HttpMethod.Post, "latest", HttpStatusCode.NoContent, original);
+        var json = await JsonDelivery(right);
+        Require(Crypto.Decrypt(rightKey, right.Device, laptop, json).SequenceEqual(payload), "v1 payload");
         v1 = Math.Min(v1, clock.ElapsedMilliseconds);
         clock.Restart();
         var envelope = Crypto.Encrypt(leftKey, laptop.Id, payload, [laptop, desktop]);
@@ -107,6 +200,8 @@ foreach (var size in new[] { 64 * 1024, 1024 * 1024, Limits.Content })
     }
     Console.WriteLine($"SPEED {size,10:N0} bytes (best of 3): v1 JSON {v1,5} ms, v2 binary {v2,5} ms");
 }
+if (args.Contains("--cycles") && http.BaseAddress.IsLoopback)
+    await Endurance.Run(http.BaseAddress.ToString(),left.Token,time.Token);
 await modern.CloseAsync(WebSocketCloseStatus.NormalClosure, null, time.Token);
 Console.WriteLine("PASS: v2 binary upload/download, signals, protocol flag, stale ticket rejection.");
 
@@ -123,6 +218,34 @@ await Expect(right, HttpMethod.Get, "state", HttpStatusCode.Unauthorized);
 await Expect(right, HttpMethod.Get, "latest", HttpStatusCode.Unauthorized);
 await Expect(left, HttpMethod.Get, "latest", HttpStatusCode.NoContent);
 Console.WriteLine("PASS: registration, join, verification, WebSocket presence, isolation, ordering and revocation.");
+
+const string newPassword = "new local test passphrase";
+async Task<PasswordChallenge> Challenge()
+{
+    using var r = await Send(left,HttpMethod.Post,"password/challenge");
+    r.EnsureSuccessStatusCode();
+    return (await r.Content.ReadFromJsonAsync<PasswordChallenge>())!;
+}
+async Task Change(byte[] proof, HttpStatusCode expected)
+{
+    using var request = new HttpRequestMessage(HttpMethod.Post,"password/change");
+    request.Headers.Authorization = new("Bearer",left.Token);
+    request.Content = JsonContent.Create(new PasswordChange(newPassword,proof));
+    using var r = await http.SendAsync(request);
+    Require(r.StatusCode == expected,"password change");
+}
+var nonce = await Challenge();
+await Change(PasswordProof.Make(outsiderKey,nonce.PublicKey,left.Device,newPassword),HttpStatusCode.Forbidden);
+nonce = await Challenge();
+var valid = PasswordProof.Make(leftKey,nonce.PublicKey,left.Device,newPassword);
+await Change(valid,HttpStatusCode.NoContent);
+await Change(valid,HttpStatusCode.Forbidden);
+using(var refused = await http.PostAsJsonAsync("login",new Credentials(login,"local test passphrase","test",Crypto.PublicKey(rightKey))))
+    Require(refused.StatusCode == HttpStatusCode.BadRequest,$"old password rejected, got {refused.StatusCode}");
+using(var accepted = await http.PostAsJsonAsync("login",new Credentials(login,newPassword,"test",Crypto.PublicKey(rightKey))))
+    accepted.EnsureSuccessStatusCode();
+await Expect(left,HttpMethod.Get,"state",HttpStatusCode.OK);
+Console.WriteLine("PASS paired password reset, proof isolation, replay rejection, existing session kept");
 
 async Task Transfer(Session from, ECDiffieHellman fromKey, Device sender,
     Session to, ECDiffieHellman toKey, Device recipient, byte[] content, bool quiet = false)
@@ -161,9 +284,9 @@ async Task<Signal> NextSignal()
     return Wire.Decode(buffer.AsSpan(0, message.Count)) ?? throw new InvalidOperationException("Failed: v2 signal");
 }
 
-async Task Upload(Session session, Envelope item, bool begun, HttpStatusCode status)
+async Task Upload(Session session, Envelope item, bool begun, HttpStatusCode status, Guid? local = null)
 {
-    using var request = new HttpRequestMessage(HttpMethod.Post, $"v2/latest/{item.Id}" + (begun ? "?begun=true" : ""));
+    using var request = new HttpRequestMessage(HttpMethod.Post, $"v2/latest/{item.Id}" + (local != null ? $"?lan={local}" : begun ? "?begun=true" : ""));
     request.Headers.Authorization = new("Bearer", session.Token);
     request.Content = new ByteArrayContent(Wire.Upload(item));
     request.Content.Headers.ContentType = new(Wire.Binary);
@@ -200,13 +323,13 @@ async Task<State> State(Session session)
     return (await response.Content.ReadFromJsonAsync<State>())!;
 }
 
-async Task Expect(Session session, HttpMethod method, string path, HttpStatusCode status, Envelope? item = null)
+async Task Expect(Session session, HttpMethod method, string path, HttpStatusCode status, object? item = null)
 {
     using var response = await Send(session, method, path, item);
     Require(response.StatusCode == status, $"{method} {path}: expected {status}, got {response.StatusCode}");
 }
 
-async Task<HttpResponseMessage> Send(Session session, HttpMethod method, string path, Envelope? item = null)
+async Task<HttpResponseMessage> Send(Session session, HttpMethod method, string path, object? item = null)
 {
     using var request = new HttpRequestMessage(method, path);
     request.Headers.Authorization = new("Bearer", session.Token);
